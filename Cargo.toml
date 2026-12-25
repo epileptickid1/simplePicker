@@ -1,0 +1,23 @@
+[package]
+name = "simplepicker"
+version = "0.1.0"
+edition = "2024"
+
+# The command to type.
+[[bin]]
+name = "spick"
+path = "src/main.rs"
+
+[dependencies]
+mimalloc = { version = "3.7.3", default-features = false }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+serde_json = "1.0.157"
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+zstd = { version = "0.14.6", default-features = false, features = ["with-rust-allocator"] }
+
+[dev-dependencies]
+memchr = "2.8.4"
+
+[[bench]]
+name = "kernels"
+harness = false

@@ -1,0 +1,959 @@
+//! Asks the agents what their open sessions are doing. They are only asked: no agent is started
+//! and nothing is changed.
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::fs;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::os::windows::io::{
+    AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, OwnedHandle, OwnedSocket, RawHandle,
+    RawSocket,
+};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::ptr;
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::{Value, json};
+use tungstenite::{Message, WebSocket};
+
+use crate::launch;
+use crate::session::{Agent, Status};
+use crate::sources::Roots;
+
+/// The agents that can be asked.
+pub const AGENTS: [Agent; 2] = [Agent::Claude, Agent::Codex];
+const EVERY: Duration = Duration::from_secs(2);
+/// Claude Code is asked at least this often even if its files stay the same: a process that was
+/// killed leaves them as they were.
+const AT_LEAST_EVERY: Duration = Duration::from_secs(10);
+/// An agent that has not answered by then is not waited for.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// The name with which Codex itself checks on its server. The server puts the name of any other
+/// client into its own requests to OpenAI, so with a name of its own simplePicker would change
+/// how your Codex presents itself.
+const CODEX_CLIENT: &str = "codex_app_server_daemon";
+/// Set when a new version of Codex treats that name like any other. Codex is not asked again then.
+static CODEX_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// What an agent says about its sessions.
+#[derive(Debug, Default, PartialEq)]
+pub struct Report {
+    /// Without an answer nothing is known about the sessions that are not listed here.
+    pub answered: bool,
+    /// The open sessions by ID.
+    pub open: HashMap<String, Open>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Open {
+    /// `None` if it is not known what the session is doing.
+    pub status: Option<Status>,
+    /// What a session that needs you is waiting for.
+    pub reason: Option<String>,
+    /// It waits for you, but no program has it open. Claude Code lists such background sessions
+    /// too, for example after the computer was turned off.
+    pub asleep: bool,
+}
+
+impl Report {
+    /// `None` if the status is not known.
+    pub fn status(&self, id: &str) -> Option<Status> {
+        match self.open.get(id) {
+            Some(open) => open.status,
+            None => self.answered.then_some(Status::Inactive),
+        }
+    }
+}
+
+/// Asks an agent every two seconds until the other end of `stop` is dropped.
+pub fn watch(agent: Agent, roots: &Roots, stop: &Receiver<()>, tell: impl Fn(Report)) {
+    let state = || match agent {
+        Agent::Claude => state_files(&roots.claude),
+        // Asking is as cheap as looking at files.
+        _ => None,
+    };
+    let work = || {
+        let report = ask(agent, roots);
+        let is_answered = report.answered;
+        tell(report);
+        is_answered
+    };
+    repeat(EVERY, AT_LEAST_EVERY, stop, state, work);
+}
+
+/// Repeats the work until the other end of `stop` is dropped. After work that is done, as it says
+/// itself, there is a longer pause for as long as the state is known and stays the same.
+fn repeat<S: PartialEq>(
+    every: Duration,
+    at_least_every: Duration,
+    stop: &Receiver<()>,
+    state: impl Fn() -> Option<S>,
+    work: impl Fn() -> bool,
+) {
+    let mut last: Option<(Instant, S)> = None;
+    loop {
+        let now = Instant::now();
+        // It is looked at before the work: what changes during it may be missed.
+        let state = state();
+        let is_same = last.as_ref().is_some_and(|(at, before)| {
+            state.as_ref() == Some(before) && now.duration_since(*at) < at_least_every
+        });
+        if !is_same {
+            let is_done = work();
+            last = state.filter(|_| is_done).map(|state| (now, state));
+        }
+        let next = now + every;
+        let pause = next.saturating_duration_since(Instant::now());
+        if stop.recv_timeout(pause) != Err(RecvTimeoutError::Timeout) {
+            return;
+        }
+    }
+}
+
+/// The files from which `claude agents` answers and when they were changed. They change together
+/// with the statuses, so it is not necessary to start a program every two seconds.
+/// `None` if this version of Claude Code has no such files.
+fn state_files(claude: &Path) -> Option<Vec<(PathBuf, SystemTime)>> {
+    let files = |dir: &str| fs::read_dir(claude.join(dir));
+    let sessions = files("sessions").ok()?.flatten().map(|file| file.path());
+    let jobs = files("jobs").into_iter().flatten().flatten();
+    let jobs = jobs.map(|job| job.path().join("state.json"));
+    let changed = |file: PathBuf| {
+        let time = fs::metadata(&file).ok()?.modified().ok()?;
+        Some((file, time))
+    };
+    let mut files: Vec<_> = sessions.chain(jobs).filter_map(changed).collect();
+    files.sort_unstable();
+    Some(files)
+}
+
+fn ask(agent: Agent, roots: &Roots) -> Report {
+    let open = match agent {
+        Agent::Claude => launch::program(agent).and_then(|program| claude(&program, PATIENCE)),
+        Agent::Codex => codex(&roots.codex, PATIENCE, &CODEX_CHANGED),
+        Agent::Agy => None,
+    };
+    let mut report = Report {
+        answered: open.is_some(),
+        open: open.unwrap_or_default(),
+    };
+    if agent == Agent::Codex {
+        for id in locked(&roots.codex) {
+            report.open.entry(id).or_default();
+        }
+    }
+    report
+}
+
+fn claude(program: &Path, patience: Duration) -> Option<HashMap<String, Open>> {
+    let mut command = Command::new(program);
+    command
+        .args(["agents", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let (child, _limit) = start(&mut command, patience).ok()?;
+    let output = child.wait_with_output().ok()?;
+    claude_sessions(&serde_json::from_slice(&output.stdout).ok()?)
+}
+
+/// <https://code.claude.com/docs/en/agent-view#list-sessions-as-json>
+fn claude_sessions(report: &Value) -> Option<HashMap<String, Open>> {
+    let open = |session: &Value| {
+        let id = session["sessionId"].as_str()?.to_owned();
+        // The first is about the process, the second about the task of a background session.
+        let status = match (session["status"].as_str(), session["state"].as_str()) {
+            (Some("waiting"), _) => Some(Status::NeedsYou),
+            // A task can go on without you after a pause, for example in a loop.
+            (Some("busy"), _) | (_, Some("working")) => Some(Status::Working),
+            // An answer that ends with a question makes a task blocked, but it is a whole answer.
+            (Some("idle"), _) | (_, Some("blocked")) => Some(Status::Ready),
+            _ => None,
+        };
+        let reason = session["waitingFor"].as_str().map(str::to_owned);
+        let open = Open {
+            status,
+            reason,
+            asleep: status == Some(Status::Ready) && session["pid"].is_null(),
+        };
+        Some((id, open))
+    };
+    let mut sessions: Vec<_> = report.as_array()?.iter().filter_map(open).collect();
+    // A session that is open in two windows is listed twice. The last one stays, the most urgent.
+    sessions.sort_by_key(|(_, open)| Reverse((open.status, open.asleep)));
+    Some(sessions.into_iter().collect())
+}
+
+/// All Codex windows in terminals share one server. It listens on a socket with a path instead of
+/// an address, the same one to which `codex app-server proxy` connects.
+fn codex(home: &Path, patience: Duration, changed: &AtomicBool) -> Option<HashMap<String, Open>> {
+    if changed.load(Ordering::Relaxed) {
+        return None;
+    }
+    let path = home
+        .join("app-server-control")
+        .join("app-server-control.sock");
+    match connect(&path) {
+        Ok(stream) => {
+            let until = Instant::now() + patience;
+            codex_sessions(Impatient { stream, until }, changed)
+        }
+        // The first window starts the server. Without it nothing is open.
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => Some(HashMap::new()),
+        // For example, an older version, which has no such folder.
+        Err(_) => None,
+    }
+}
+
+/// The server subscribes every client to all new sessions, and it does not unload a session that
+/// has subscribers, even if its window is closed. So this connects, asks and leaves.
+fn codex_sessions(
+    connection: impl Read + Write,
+    changed: &AtomicBool,
+) -> Option<HashMap<String, Open>> {
+    let (socket, _) = tungstenite::client("ws://localhost/", connection).ok()?;
+    let mut server = Server { socket, calls: 0 };
+    let name = json!({"name": CODEX_CLIENT, "version": env!("CARGO_PKG_VERSION")});
+    let hello = server.call("initialize", json!({"clientInfo": name}))?;
+    // This is how the server presents itself to OpenAI from now on. If it does not say it or
+    // refuses the name, nothing can be asked either.
+    if hello["userAgent"].as_str()?.contains(CODEX_CLIENT) {
+        changed.store(true, Ordering::Relaxed);
+        return None;
+    }
+    server.send(&json!({"method": "initialized"}))?;
+    let loaded = server.call("thread/loaded/list", json!({}))?;
+    let mut open = HashMap::new();
+    for id in loaded["data"].as_array()? {
+        let id = id.as_str()?;
+        let thread = json!({"threadId": id, "includeTurns": false});
+        let answer = server.call("thread/read", thread)?;
+        if let Some(session) = codex_session(&answer["thread"]["status"]) {
+            open.insert(id.to_owned(), session);
+        }
+    }
+    // The server does not answer to this. It does not matter if it fails: everything is known.
+    let _ = server.socket.close(None);
+    Some(open)
+}
+
+/// `None` if the session has just been closed.
+fn codex_session(status: &Value) -> Option<Open> {
+    let flags = status["activeFlags"].as_array().into_iter().flatten();
+    let waits_for = |flag: &Value| match flag.as_str()? {
+        "waitingOnApproval" => Some("approval"),
+        "waitingOnUserInput" => Some("your answer"),
+        _ => None,
+    };
+    let reasons: Vec<_> = flags.filter_map(waits_for).collect();
+    let status = match status["type"].as_str() {
+        Some("notLoaded") => return None,
+        Some("active") if reasons.is_empty() => Some(Status::Working),
+        Some("active") => Some(Status::NeedsYou),
+        // An error has ended the last turn of the second one. It is also your turn there.
+        Some("idle" | "systemError") => Some(Status::Ready),
+        _ => None,
+    };
+    let reason = (!reasons.is_empty()).then(|| reasons.join(", "));
+    Some(Open {
+        status,
+        reason,
+        asleep: false,
+    })
+}
+
+/// JSON-RPC over WebSocket.
+struct Server<S> {
+    socket: WebSocket<S>,
+    calls: u64,
+}
+
+impl<S: Read + Write> Server<S> {
+    fn send(&mut self, message: &Value) -> Option<()> {
+        self.socket.send(message.to_string().into()).ok()
+    }
+
+    /// The result of a method, null if the server refuses. `None` if the connection is lost.
+    fn call(&mut self, method: &str, params: Value) -> Option<Value> {
+        self.calls += 1;
+        self.send(&json!({"id": self.calls, "method": method, "params": params}))?;
+        loop {
+            let Message::Text(text) = self.socket.read().ok()? else {
+                continue;
+            };
+            let mut message: Value = serde_json::from_str(&text).ok()?;
+            // News and questions of the server come in between.
+            if message["id"] == self.calls && message["method"].is_null() {
+                return Some(message["result"].take());
+            }
+        }
+    }
+}
+
+/// A connection that ends when the time is up, however often something comes.
+struct Impatient {
+    stream: TcpStream,
+    until: Instant,
+}
+
+impl Impatient {
+    /// The time that is left. If there is none, it is an error.
+    fn left(&self) -> io::Result<Option<Duration>> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        Ok(Some(left))
+    }
+}
+
+impl Read for Impatient {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(self.left()?)?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Impatient {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(self.left()?)?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+#[link(name = "ws2_32")]
+unsafe extern "system" {
+    fn WSAStartup(version: u16, info: *mut u64) -> i32;
+    fn WSASocketW(
+        family: i32,
+        kind: i32,
+        protocol: i32,
+        info: *const c_void,
+        group: u32,
+        flags: u32,
+    ) -> RawSocket;
+    #[link_name = "connect"]
+    fn connect_socket(socket: RawSocket, address: *const c_void, len: i32) -> i32;
+}
+
+/// Connects to a socket with a path. The standard library cannot do it on Windows yet, but it can
+/// work with such a connection as with any other.
+fn connect(path: &Path) -> io::Result<TcpStream> {
+    let socket = socket()?;
+    let address = address(path)?;
+    let len = address.len() as i32;
+    // SAFETY: the socket is open, the address has this length.
+    match unsafe { connect_socket(socket.as_raw_socket(), address.as_ptr().cast(), len) } {
+        0 => Ok(socket.into()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+const AF_UNIX: u8 = 1;
+
+fn socket() -> io::Result<OwnedSocket> {
+    const SOCK_STREAM: i32 = 1;
+    // If the programs started here got the connection too, it would stay open as long as they run.
+    const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
+    const WSA_FLAG_OVERLAPPED: u32 = 0x01;
+    static STARTED: Once = Once::new();
+    // SAFETY: WSADATA takes 408 bytes. If this fails, there will be no socket either.
+    STARTED.call_once(|| unsafe {
+        WSAStartup(0x0202, [0_u64; 51].as_mut_ptr());
+    });
+    let flags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT;
+    // SAFETY: the pointer may be null, the new socket belongs to nobody else.
+    unsafe {
+        let socket = WSASocketW(AF_UNIX.into(), SOCK_STREAM, 0, ptr::null(), 0, flags);
+        if socket == RawSocket::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedSocket::from_raw_socket(socket))
+    }
+}
+
+/// `sockaddr_un`: the family in two bytes, then the path with a zero at the end.
+fn address(path: &Path) -> io::Result<[u8; 110]> {
+    let mut address = [0; 110];
+    let path = path.to_str().ok_or(ErrorKind::InvalidInput)?.as_bytes();
+    if path.len() >= address.len() - 2 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    address[0] = AF_UNIX;
+    address[2..2 + path.len()].copy_from_slice(path);
+    Ok(address)
+}
+
+/// The sessions that any Codex keeps open, also Codex Desktop, which does not use the shared
+/// server. Each has a locked file. Reading such a file fails, so nothing gets locked here.
+fn locked(codex: &Path) -> Vec<String> {
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    let files = fs::read_dir(codex.join("thread-writer-locks"));
+    let paths = files.into_iter().flatten().flatten().map(|f| f.path());
+    paths
+        .filter(|path| {
+            fs::read(path).is_err_and(|e| e.raw_os_error() == Some(ERROR_LOCK_VIOLATION))
+        })
+        .filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned()))
+        .collect()
+}
+
+/// Starts a program that is not seen and cannot touch this console: it gets one of its own.
+/// It ends together with everything it has started when the time is up or the second value dropped.
+fn start(command: &mut Command, patience: Duration) -> io::Result<(Child, Sender<()>)> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let child = command.creation_flags(CREATE_NO_WINDOW).spawn()?;
+    let group = group(&child)?;
+    let (limit, dropped) = mpsc::channel();
+    thread::spawn(move || {
+        let _: Result<(), _> = dropped.recv_timeout(patience);
+        drop(group);
+    });
+    Ok((child, limit))
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateJobObjectW(security: *const c_void, name: *const u16) -> RawHandle;
+    fn SetInformationJobObject(job: RawHandle, class: i32, info: *const c_void, len: u32) -> i32;
+    fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+}
+
+/// The program and everything it starts. All of them end when the handle is closed,
+/// even if this program has crashed.
+fn group(child: &Child) -> io::Result<OwnedHandle> {
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION. Only the flags are set, they are the third field.
+    const LIMITS: i32 = 9;
+    const KILL_ON_JOB_CLOSE: u64 = 0x2000;
+    let mut limits = [0_u64; 18];
+    limits[2] = KILL_ON_JOB_CLOSE;
+    let len = size_of_val(&limits) as u32;
+    // SAFETY: the pointers are null where that is allowed or point to `limits` of this length,
+    // the handles are open.
+    unsafe {
+        let job = CreateJobObjectW(ptr::null(), ptr::null());
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = OwnedHandle::from_raw_handle(job);
+        let limits = limits.as_ptr().cast();
+        if SetInformationJobObject(job.as_raw_handle(), LIMITS, limits, len) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // This fails only if the program has already ended.
+        AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle());
+        Ok(job)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::sources::TempDir;
+
+    fn open(status: Status, reason: Option<&str>) -> Open {
+        Open {
+            status: Some(status),
+            reason: reason.map(str::to_owned),
+            asleep: false,
+        }
+    }
+
+    #[test]
+    fn understands_the_report_of_claude() {
+        let report = json!([
+            {"pid": 1, "cwd": "C:\\dev", "kind": "interactive", "startedAt": 5, "sessionId": "busy", "name": "a", "status": "busy"},
+            {"pid": 2, "kind": "interactive", "sessionId": "idle", "status": "idle"},
+            {"pid": 3, "kind": "interactive", "sessionId": "asks", "status": "waiting", "waitingFor": "permission prompt"},
+            {"pid": 4, "id": "x", "kind": "background", "sessionId": "works", "status": "busy", "state": "working"},
+            {"pid": 5, "id": "x", "kind": "background", "sessionId": "loops", "status": "idle", "state": "working"},
+            {"pid": 6, "id": "x", "kind": "background", "sessionId": "done", "status": "idle", "state": "done"},
+            {"pid": 7, "id": "x", "kind": "background", "sessionId": "blocked", "status": "idle", "state": "blocked"},
+            {"id": "x", "kind": "background", "sessionId": "no process", "state": "blocked"},
+            {"pid": 8, "id": "x", "kind": "background", "sessionId": "asks for a tool", "status": "waiting", "state": "blocked", "waitingFor": "permission prompt"},
+            {"pid": 8, "id": "x", "kind": "background", "sessionId": "goes on", "status": "busy", "state": "blocked"},
+            {"id": "x", "kind": "background", "sessionId": "no process, works", "state": "working"},
+            {"pid": 8, "kind": "interactive", "sessionId": "new", "status": "dreaming"},
+            {"pid": 9, "kind": "interactive", "status": "busy"},
+            null,
+        ]);
+        let expected = HashMap::from(
+            [
+                ("busy", open(Status::Working, None)),
+                ("idle", open(Status::Ready, None)),
+                ("asks", open(Status::NeedsYou, Some("permission prompt"))),
+                ("works", open(Status::Working, None)),
+                ("loops", open(Status::Working, None)),
+                ("done", open(Status::Ready, None)),
+                ("blocked", open(Status::Ready, None)),
+                (
+                    "no process",
+                    Open {
+                        asleep: true,
+                        ..open(Status::Ready, None)
+                    },
+                ),
+                (
+                    "asks for a tool",
+                    open(Status::NeedsYou, Some("permission prompt")),
+                ),
+                ("goes on", open(Status::Working, None)),
+                ("no process, works", open(Status::Working, None)),
+                ("new", Open::default()),
+            ]
+            .map(|(id, open)| (id.to_owned(), open)),
+        );
+        assert_eq!(claude_sessions(&report), Some(expected));
+        assert_eq!(claude_sessions(&json!([])), Some(HashMap::new()));
+        assert_eq!(claude_sessions(&json!({"error": "text"})), None);
+    }
+
+    #[test]
+    fn takes_the_most_urgent_of_two_windows() {
+        let window = |status| json!({"sessionId": "both", "status": status});
+        for (one, other, expected) in [
+            ("idle", "busy", Status::Working),
+            ("waiting", "busy", Status::NeedsYou),
+            ("waiting", "idle", Status::NeedsYou),
+        ] {
+            for report in [[one, other], [other, one]] {
+                let report = json!(report.map(window));
+                let open = claude_sessions(&report).unwrap();
+                assert_eq!(open["both"].status, Some(expected), "{report}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_counts_more_than_a_sleeping_session() {
+        let window = json!({"pid": 1, "sessionId": "both", "status": "idle"});
+        let asleep = json!({"sessionId": "both", "state": "blocked"});
+        for report in [[&window, &asleep], [&asleep, &window]] {
+            let open = claude_sessions(&json!(report)).unwrap();
+            assert!(!open["both"].asleep);
+        }
+    }
+
+    #[test]
+    fn tells_unknown_from_inactive() {
+        let mut report = Report::default();
+        assert_eq!(report.status("any"), None);
+        report.answered = true;
+        assert_eq!(report.status("any"), Some(Status::Inactive));
+        let ready = open(Status::Ready, None);
+        report.open.insert("ready".to_owned(), ready);
+        assert_eq!(report.status("ready"), Some(Status::Ready));
+    }
+
+    /// A program for a test: a batch file.
+    fn program(dir: &TempDir, name: &str, script: &str) -> std::path::PathBuf {
+        let path = dir.0.join(name);
+        fs::write(&path, format!("@echo off\r\n{script}\r\n")).unwrap();
+        path
+    }
+
+    #[test]
+    fn asks_claude() {
+        let dir = TempDir::new("status-claude");
+        let report = r#"[{"sessionId":"one","status":"busy"}]"#;
+        fs::write(dir.0.join("report.json"), report).unwrap();
+        let ask = |script| claude(&program(&dir, "claude.cmd", script), PATIENCE);
+
+        let script = r#"if "%*"=="agents --json" type "%~dp0report.json""#;
+        let expected = HashMap::from([("one".to_owned(), open(Status::Working, None))]);
+        assert_eq!(ask(script), Some(expected));
+        // An older version, a warning before the report, a program that cannot start.
+        assert_eq!(ask("echo unknown command>&2& exit /b 1"), None);
+        assert_eq!(ask("echo Warning& echo []"), None);
+        assert_eq!(claude(&dir.0.join("gone.cmd"), PATIENCE), None);
+    }
+
+    /// The answer to a question that takes as long as it may and not longer.
+    fn hangs<T>(ask: impl Fn(Duration) -> T) -> T {
+        let started = Instant::now();
+        let answer = ask(Duration::from_millis(300));
+        let passed = started.elapsed();
+        assert!(passed > Duration::from_millis(290), "{passed:?}");
+        assert!(passed < Duration::from_secs(10), "{passed:?}");
+        answer
+    }
+
+    #[test]
+    fn does_not_wait_for_a_program_that_hangs() {
+        let dir = TempDir::new("status-hangs");
+        // The output stays open until the program started from the script has ended too.
+        let program = program(&dir, "hangs.cmd", "ping -n 60 127.0.0.1");
+        assert_eq!(hangs(|patience| claude(&program, patience)), None);
+    }
+
+    #[test]
+    fn sees_when_claude_changes_its_files() {
+        let dir = TempDir::new("status-files");
+        // Without the folder nothing is known, so Claude Code has to be asked every time.
+        assert_eq!(state_files(&dir.0), None);
+        let (sessions, job) = (dir.0.join("sessions"), dir.0.join("jobs").join("one"));
+        fs::create_dir(&sessions).unwrap();
+        fs::create_dir_all(&job).unwrap();
+        fs::write(dir.0.join("jobs").join("pins.json"), "").unwrap();
+        assert_eq!(state_files(&dir.0), Some(Vec::new()));
+
+        let mut before = state_files(&dir.0);
+        let mut is_changed = || {
+            let now = state_files(&dir.0);
+            assert_eq!(now, state_files(&dir.0));
+            std::mem::replace(&mut before, now.clone()) != now
+        };
+        // The new text is as long as the old one.
+        for text in ["busy", "idle"] {
+            for file in [sessions.join("1.json"), job.join("state.json")] {
+                thread::sleep(Duration::from_millis(20));
+                fs::write(file, text).unwrap();
+                assert!(is_changed());
+            }
+        }
+        assert!(!is_changed());
+        fs::remove_file(sessions.join("1.json")).unwrap();
+        assert!(is_changed());
+    }
+
+    #[test]
+    fn repeats_only_what_can_give_something_new() {
+        const SOON: Duration = Duration::from_millis(5);
+        const LATER: Duration = Duration::from_secs(600);
+        // How often the work is done in the time for at least several repetitions.
+        let count = |at_least_every, state: fn(usize) -> Option<usize>, is_done| {
+            let (stop, stopped) = mpsc::channel::<()>();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(300));
+                drop(stop);
+            });
+            let (times, works) = (Cell::new(0), Cell::new(0));
+            let state = || {
+                times.set(times.get() + 1);
+                state(times.get())
+            };
+            let work = || {
+                works.set(works.get() + 1);
+                is_done
+            };
+            repeat(SOON, at_least_every, &stopped, state, work);
+            works.get()
+        };
+        assert_eq!(count(LATER, |_| Some(7), true), 1);
+        // The state changes once, on the third time.
+        assert_eq!(count(LATER, |time| Some(time.min(3) / 3), true), 2);
+        // The state is not known, there was no answer, the answer is too old.
+        assert!(count(LATER, |_| None, true) > 2);
+        assert!(count(LATER, |_| Some(7), false) > 2);
+        assert!(count(SOON, |_| Some(7), true) > 2);
+    }
+
+    /// Input and output of the two ends of a talk as one connection.
+    struct Pipes<R, W>(R, W);
+
+    impl<R: Read, W> Read for Pipes<R, W> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl<R, W: Write> Write for Pipes<R, W> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.1.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.1.flush()
+        }
+    }
+
+    /// A made-up server for one client. Returns the messages it has got.
+    /// `answer` gives everything the server sends after a message.
+    fn serve(client: impl Read + Write, answer: fn(&Value) -> Vec<Value>) -> Vec<Value> {
+        let Ok(mut client) = tungstenite::accept(client) else {
+            panic!("this is not a client");
+        };
+        let mut got = Vec::new();
+        loop {
+            match client.read() {
+                Ok(Message::Text(text)) => {
+                    let message = serde_json::from_str(&text).unwrap();
+                    client.send(Message::Ping("ping".into())).unwrap();
+                    for answer in answer(&message) {
+                        if answer.is_null() {
+                            return got;
+                        }
+                        client.send(answer.to_string().into()).unwrap();
+                    }
+                    got.push(message);
+                }
+                Ok(Message::Close(_)) => {
+                    got.push(json!("close"));
+                    // Codex does not say goodbye, the client must leave without waiting for it.
+                    assert!(matches!(client.get_mut().read(&mut [0]), Ok(0) | Err(_)));
+                    return got;
+                }
+                Ok(_) => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    /// Asks a made-up server. Also returns the messages it has got from the client.
+    fn talk(answer: fn(&Value) -> Vec<Value>) -> (Option<HashMap<String, Open>>, Vec<Value>) {
+        let (from_client, to_server) = io::pipe().unwrap();
+        let (from_server, to_client) = io::pipe().unwrap();
+        let server = thread::spawn(move || serve(Pipes(from_client, to_client), answer));
+        let open = codex_sessions(Pipes(from_server, to_server), &AtomicBool::new(false));
+        (open, server.join().unwrap())
+    }
+
+    /// Answers like the server of Codex. The ID of a session here tells its status.
+    fn like_codex(message: &Value) -> Vec<Value> {
+        let id = &message["id"];
+        let result = |result| json!({"id": id, "result": result});
+        let news = json!({"method": "account/updated", "params": {}});
+        match message["method"].as_str().unwrap() {
+            "initialize" => {
+                let agent = "codex-tui/0.180.0 (Windows; x86_64) unknown (codex-tui; 0.180.0)";
+                vec![result(json!({"userAgent": agent})), news]
+            }
+            "initialized" => vec![news],
+            "thread/loaded/list" => {
+                let ids = [
+                    "idle",
+                    "active",
+                    "notLoaded",
+                    "systemError",
+                    "asks",
+                    "asks twice",
+                ];
+                let ids = [&ids[..], &["dreaming", "refused"]].concat();
+                vec![news, result(json!({"data": ids, "nextCursor": null}))]
+            }
+            "thread/read" => {
+                let session = message["params"]["threadId"].as_str().unwrap();
+                let (kind, flags) = match session {
+                    "refused" => return vec![json!({"id": id, "error": {"code": -32600}})],
+                    "asks" => ("active", vec!["waitingOnApproval"]),
+                    "asks twice" => ("active", vec!["waitingOnApproval", "waitingOnUserInput"]),
+                    "active" => ("active", vec!["somethingNew"]),
+                    kind => (kind, vec![]),
+                };
+                let status = json!({"type": kind, "activeFlags": flags});
+                // Neither a question to the user with the same number nor another number is an answer.
+                let question = json!({"id": id, "method": "item/requestApproval", "params": {}});
+                let other = json!({"id": 999, "result": {}});
+                vec![
+                    other,
+                    question,
+                    result(json!({"thread": {"id": session, "status": status}})),
+                ]
+            }
+            other => panic!("the server must not be asked for {other}"),
+        }
+    }
+
+    #[test]
+    fn asks_the_server_of_codex() {
+        let (open, got) = talk(like_codex);
+        let open = open.unwrap();
+        let mut seen: Vec<_> = open
+            .iter()
+            .map(|(id, open)| (id.as_str(), open.status, open.reason.as_deref()))
+            .collect();
+        seen.sort_unstable();
+        #[rustfmt::skip]
+        assert_eq!(seen, [
+            ("active", Some(Status::Working), None),
+            ("asks", Some(Status::NeedsYou), Some("approval")),
+            ("asks twice", Some(Status::NeedsYou), Some("approval, your answer")),
+            ("dreaming", None, None),
+            ("idle", Some(Status::Ready), None),
+            ("refused", None, None),
+            ("systemError", Some(Status::Ready), None),
+        ]);
+
+        // It says hello, asks and says goodbye.
+        let client = &got[0]["params"]["clientInfo"]["name"];
+        assert_eq!(client, CODEX_CLIENT);
+        let methods = got.iter().map(|message| message["method"].as_str());
+        let mut expected = vec![
+            Some("initialize"),
+            Some("initialized"),
+            Some("thread/loaded/list"),
+        ];
+        expected.extend([Some("thread/read"); 8]);
+        expected.push(None);
+        assert_eq!(methods.collect::<Vec<_>>(), expected);
+        assert_eq!(
+            got[3]["params"],
+            json!({"threadId": "idle", "includeTurns": false})
+        );
+        assert_eq!(got.last(), Some(&json!("close")));
+    }
+
+    #[test]
+    fn needs_a_whole_answer_from_codex() {
+        // The server ends in the middle, for example for an update of Codex.
+        let (open, _) = talk(|message| match message["method"].as_str() {
+            Some("thread/read") => vec![Value::Null],
+            _ => like_codex(message),
+        });
+        assert_eq!(open, None);
+        // It does not know the method.
+        let (open, _) = talk(|message| match message["method"].as_str() {
+            Some("thread/loaded/list") => {
+                vec![json!({"id": message["id"], "error": {}}), Value::Null]
+            }
+            _ => like_codex(message),
+        });
+        assert_eq!(open, None);
+        // Something else answers.
+        let answer = b"HTTP/1.1 404 Not Found\r\n\r\n";
+        let changed = AtomicBool::new(false);
+        assert_eq!(
+            codex_sessions(Pipes(&answer[..], io::sink()), &changed),
+            None
+        );
+        assert!(!changed.into_inner());
+    }
+
+    #[test]
+    fn leaves_codex_alone_if_the_name_gets_into_its_requests() {
+        let greet = |hello: fn(&Value) -> Value| {
+            let (from_client, to_server) = io::pipe().unwrap();
+            let (from_server, to_client) = io::pipe().unwrap();
+            let changed = AtomicBool::new(false);
+            thread::scope(|scope| {
+                scope.spawn(|| codex_sessions(Pipes(from_server, to_server), &changed));
+                let mut server = tungstenite::accept(Pipes(from_client, to_client)).unwrap();
+                let Message::Text(text) = server.read().unwrap() else {
+                    panic!("this is not a greeting");
+                };
+                let message: Value = serde_json::from_str(&text).unwrap();
+                server.send(hello(&message).to_string().into()).unwrap();
+                // Nothing else is asked.
+                assert!(server.read().is_err());
+            });
+            changed.into_inner()
+        };
+        // The name is the first one the server has got, or only the last one.
+        assert!(greet(|message| {
+            let agent = "codex_app_server_daemon/9.0.0 (Windows; x86_64) unknown";
+            json!({"id": message["id"], "result": {"userAgent": agent}})
+        }));
+        assert!(greet(|message| {
+            let agent =
+                "codex-tui/9.0.0 (Windows; x86_64) unknown (codex_app_server_daemon; 0.1.0)";
+            json!({"id": message["id"], "result": {"userAgent": agent}})
+        }));
+        // A refusal changes nothing in Codex, so it can be asked again.
+        assert!(!greet(|message| json!({"id": message["id"], "error": {}})));
+
+        // Once it is known, even a server that is there is not asked.
+        let dir = TempDir::new("cdx-off");
+        fs::create_dir(dir.0.join("app-server-control")).unwrap();
+        let _listener = listener(&dir);
+        let started = Instant::now();
+        assert_eq!(codex(&dir.0, PATIENCE, &AtomicBool::new(true)), None);
+        assert!(started.elapsed() < PATIENCE);
+    }
+
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn bind(socket: RawSocket, address: *const c_void, len: i32) -> i32;
+        fn listen(socket: RawSocket, waiting: i32) -> i32;
+        fn accept(socket: RawSocket, address: *mut c_void, len: *mut i32) -> RawSocket;
+    }
+
+    /// Listens where Codex does. The folder must exist.
+    fn listener(home: &TempDir) -> OwnedSocket {
+        let path = home.0.join("app-server-control/app-server-control.sock");
+        let socket = socket().unwrap();
+        let address = address(&path).unwrap();
+        let len = address.len() as i32;
+        // SAFETY: the socket is open, the address has this length.
+        unsafe {
+            assert_eq!(
+                bind(socket.as_raw_socket(), address.as_ptr().cast(), len),
+                0
+            );
+            assert_eq!(listen(socket.as_raw_socket(), 5), 0);
+        }
+        socket
+    }
+
+    #[test]
+    fn finds_the_server_of_codex() {
+        let changed = &AtomicBool::new(false);
+        // The path of a socket has to be shorter than 108 bytes, so the name is short.
+        let dir = TempDir::new("cdx");
+        // An older version has no such folder, so nothing is known.
+        assert_eq!(codex(&dir.0, PATIENCE, changed), None);
+        fs::create_dir(dir.0.join("app-server-control")).unwrap();
+        // There is no server now, so nothing is open.
+        assert_eq!(codex(&dir.0, PATIENCE, changed), Some(HashMap::new()));
+
+        let listener = listener(&dir);
+        let home = dir.0.clone();
+        let client = thread::spawn(move || codex(&home, PATIENCE, &AtomicBool::new(false)));
+        // SAFETY: the pointers may be null, the new socket belongs to nobody else.
+        let stream = unsafe {
+            let stream = accept(listener.as_raw_socket(), ptr::null_mut(), ptr::null_mut());
+            TcpStream::from_raw_socket(stream)
+        };
+        serve(stream, like_codex);
+        let open = client.join().unwrap().unwrap();
+        assert_eq!(open.len(), 7);
+        assert_eq!(open["active"].status, Some(Status::Working));
+
+        // The server is there, but it does not answer.
+        assert_eq!(hangs(|patience| codex(&dir.0, patience, changed)), None);
+        // It has ended and left its file behind.
+        drop(listener);
+        assert_eq!(codex(&dir.0, PATIENCE, changed), Some(HashMap::new()));
+
+        let long = dir.0.join("x".repeat(100));
+        assert_eq!(codex(&long, PATIENCE, changed), None);
+    }
+
+    #[test]
+    fn sees_which_sessions_are_locked() {
+        let dir = TempDir::new("status-locks");
+        assert_eq!(locked(&dir.0), [""; 0]);
+        let locks = dir.0.join("thread-writer-locks");
+        fs::create_dir(&locks).unwrap();
+        for name in ["free.lock", "held.lock"] {
+            fs::write(locks.join(name), "").unwrap();
+        }
+        // It cannot be read either, but it is not locked.
+        fs::create_dir(locks.join("folder.lock")).unwrap();
+        assert_eq!(locked(&dir.0), [""; 0]);
+        let held = fs::File::options()
+            .write(true)
+            .open(locks.join("held.lock"));
+        let held = held.unwrap();
+        held.lock().unwrap();
+        assert_eq!(locked(&dir.0), ["held"]);
+        // Nothing has got in the way of Codex.
+        let free = fs::File::open(locks.join("free.lock")).unwrap();
+        free.try_lock().unwrap();
+        drop(held);
+        assert_eq!(locked(&dir.0), ["free"]);
+    }
+}

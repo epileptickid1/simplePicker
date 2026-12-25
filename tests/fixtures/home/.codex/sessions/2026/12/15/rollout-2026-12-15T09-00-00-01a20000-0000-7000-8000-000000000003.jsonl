@@ -1,0 +1,3 @@
+{"timestamp":"2026-12-15T09:00:00.000Z","ordinal":0,"type":"session_meta","payload":{"session_id":"01a20000-0000-7000-8000-000000000003","timestamp":"2026-12-15T09:00:00.000Z","cwd":"C:\\dev\\game","originator":"codex-tui","cli_version":"0.180.0","source":"vscode","thread_source":"user","base_instructions":{"text":"You are a coding agent."},"history_mode":"paginated","id":"01a20000-0000-7000-8000-000000000003"}}
+{"timestamp":"2026-12-15T09:01:00.000Z","ordinal":1,"type":"turn_context","payload":{"turn_id":"t1","cwd":"C:\\dev\\game","model":"gpt"}}
+{"timestamp":"2026-12-15T09:02:00.000Z","ordinal":2,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt","cwd":"C:\\dev\\game"}}}

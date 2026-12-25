@@ -1,0 +1,2 @@
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T12:00:00Z","content":"<USER_REQUEST>\nлабораторна: комп’ютерні мережі\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-18.\n</ADDITIONAL_METADATA>"}
+{"step_index":1,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-18T12:01:00Z","content":"ok"}

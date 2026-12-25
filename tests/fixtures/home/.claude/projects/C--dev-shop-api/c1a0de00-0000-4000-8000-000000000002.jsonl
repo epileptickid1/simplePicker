@@ -1,0 +1,4 @@
+{"type":"user","message":{"role":"user","content":"fix the auth middleware, it lets expired tokens through"},"origin":{"kind":"human"},"promptSource":"typed","timestamp":"2026-12-20T10:00:00.000Z","entrypoint":"cli","cwd":"C:\\dev\\shop-api","sessionId":"c1a0de00-0000-4000-8000-000000000002","version":"2.1.358","gitBranch":"HEAD"}
+{"type":"ai-title","aiTitle":"Fix auth middleware","sessionId":"c1a0de00-0000-4000-8000-000000000002"}
+{"type":"custom-title","customTitle":"auth-refactor","sessionId":"c1a0de00-0000-4000-8000-000000000002"}
+{"type":"ai-title","aiTitle":"Fix auth middleware","sessionId":"c1a0de00-0000-4000-8000-000000000002"}

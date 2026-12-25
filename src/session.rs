@@ -1,0 +1,90 @@
+//! One session model for all agents.
+
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Agent {
+    Claude,
+    Codex,
+    Agy,
+}
+
+impl Agent {
+    pub fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+            Agent::Agy => "agy",
+        }
+    }
+}
+
+/// What the agent says about a session, the most urgent first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Status {
+    NeedsYou,
+    Working,
+    Ready,
+    Inactive,
+}
+
+impl Status {
+    pub fn name(self) -> &'static str {
+        match self {
+            Status::NeedsYou => "needs you",
+            Status::Working => "working",
+            Status::Ready => "ready",
+            Status::Inactive => "inactive",
+        }
+    }
+}
+
+/// What the list shows. Built without reading whole logs.
+#[derive(Clone, Debug)]
+pub struct Session {
+    pub agent: Agent,
+    pub id: String,
+    pub title: String,
+    /// Empty when the agent did not record a folder.
+    pub cwd: PathBuf,
+    pub branch: Option<String>,
+    pub updated: SystemTime,
+    /// Files with the history, oldest first.
+    pub logs: Vec<Log>,
+}
+
+impl Session {
+    /// Corrects what the quick list could not see.
+    pub fn refine(&mut self, details: &Details) {
+        if let Some(title) = &details.title {
+            self.title.clone_from(title);
+        }
+        if let Some(cwd) = &details.cwd {
+            self.cwd.clone_from(cwd);
+        }
+        if let Some(updated) = details.updated {
+            self.updated = updated;
+        }
+    }
+}
+
+/// A log file or its beginning: a reverted Codex session continues an older file from the middle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Log {
+    pub path: PathBuf,
+    /// First record that no longer belongs to the session.
+    pub until: Option<u64>,
+}
+
+/// What only a full read of the logs gives.
+#[derive(Debug, Default)]
+pub struct Details {
+    /// Your messages, oldest first.
+    pub prompts: Vec<String>,
+    // Set only if the log says so. The quick list misses a title far from both ends of a log
+    // and the last records of a packed one.
+    pub title: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub updated: Option<SystemTime>,
+}

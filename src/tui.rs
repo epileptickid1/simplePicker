@@ -1,0 +1,2068 @@
+//! The screen and the keys. The look and the behavior follow the mock-up linked in PLAN.md.
+
+use std::array;
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::env;
+use std::io;
+use std::ops::Range;
+use std::panic;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use ratatui::DefaultTerminal;
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::cursor::MoveTo;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::style::ResetColor;
+use ratatui::crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Widget;
+
+use crate::bell::Bell;
+use crate::session::{Agent, Session, Status};
+use crate::sources::{self, Roots};
+use crate::status::{self, Report};
+use crate::{launch, search};
+
+const TABS: [(&str, Option<Status>); 5] = [
+    ("All", None),
+    ("Needs you", Some(Status::NeedsYou)),
+    ("Working", Some(Status::Working)),
+    ("Ready", Some(Status::Ready)),
+    ("Inactive", Some(Status::Inactive)),
+];
+const AGENTS: [Option<Agent>; 4] = [
+    None,
+    Some(Agent::Claude),
+    Some(Agent::Codex),
+    Some(Agent::Agy),
+];
+const PAGE: usize = 10;
+/// Narrower windows have no preview.
+const PREVIEW_FROM: u16 = 90;
+/// Everything on the screen except the list.
+const OTHER_ROWS: u16 = 8;
+/// Codex keeps a session open for a minute after its last window is closed. A little more,
+/// because closing takes time too.
+const CODEX_KEEPS: Duration = Duration::from_secs(70);
+
+const DIM: Color = Color::Rgb(0x6f, 0x74, 0x7a);
+const FRAME: Color = Color::Rgb(0x4a, 0x4f, 0x55);
+const YELLOW: Color = Color::Rgb(0xf2, 0xc9, 0x4c);
+const GREEN: Color = Color::Rgb(0x4c, 0xcd, 0x6a);
+const BLUE: Color = Color::Rgb(0x4d, 0x9d, 0xff);
+const GRAY: Color = Color::Rgb(0x5c, 0x61, 0x67);
+const WHITE: Color = Color::Rgb(0xff, 0xff, 0xff);
+const SELECTED: Style = Style::new().fg(WHITE).bg(Color::Rgb(0x2b, 0x31, 0x37));
+const MATCH: Style = Style::new().fg(WHITE).bg(Color::Rgb(0x6b, 0x5a, 0x24));
+
+fn agent_color(agent: Agent) -> Color {
+    match agent {
+        Agent::Claude => Color::Rgb(0xe5, 0x9a, 0x76),
+        Agent::Codex => Color::Rgb(0x7f, 0xb4, 0xe8),
+        Agent::Agy => Color::Rgb(0xc3, 0xa0, 0xe8),
+    }
+}
+
+/// The circle before a session. Without a known status there is none.
+fn circle(status: Option<Status>) -> Span<'static> {
+    match status {
+        None => Span::raw(" "),
+        Some(Status::Inactive) => Span::styled("○", GRAY),
+        Some(status) => Span::styled("●", status_color(status)),
+    }
+}
+
+fn status_color(status: Status) -> Color {
+    match status {
+        Status::NeedsYou => YELLOW,
+        Status::Working => GREEN,
+        Status::Ready => BLUE,
+        Status::Inactive => GRAY,
+    }
+}
+
+/// Shows the picker and runs the chosen sessions until you leave it.
+/// The terminal is back to normal afterwards.
+pub fn run(roots: Roots) -> io::Result<()> {
+    let here = env::current_dir()?;
+    let (sender, news) = mpsc::channel();
+    let bell = Arc::new(Bell::new()?);
+    let tell = {
+        let bell = bell.clone();
+        move |report| {
+            // This fails only when the picker is closed.
+            let _ = sender.send(report);
+            bell.ring();
+        }
+    };
+    let failed = tell.clone();
+    let result = ratatui::try_init().and_then(|mut terminal| {
+        // The hook of ratatui restores the terminal. If another thread fails,
+        // this one is still drawing and shows what has happened.
+        let hook = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if thread::current().name() == Some("main") {
+                hook(info);
+            } else {
+                failed(News::Failed(info.to_string()));
+            }
+        }));
+        let mut app = App::new(here);
+        let mut first = true;
+        loop {
+            let (folders, reports) = (roots.clone(), tell.clone());
+            thread::spawn(move || read(&folders, reports, first));
+            app.reading = true;
+            first = false;
+            app.round += 1;
+            let watching = watch(&roots, app.round, &tell);
+            let command = app.run(&mut terminal, &news, &bell)?;
+            // While an agent has the terminal, nobody sees the statuses.
+            drop(watching);
+            let Some(command) = command else {
+                return Ok(());
+            };
+            terminal.show_cursor()?;
+            ratatui::try_restore()?;
+            // Otherwise the last agent stays visible until this one draws something. In Windows
+            // the old text is not lost: it goes up, to where you can scroll.
+            execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))?;
+            app.message = launch::run(command).err();
+            app.came_back();
+            terminal::enable_raw_mode()?;
+            execute!(io::stdout(), ResetColor, EnterAlternateScreen)?;
+            terminal.clear()?;
+            // Keys pressed for the agent must not get into the search.
+            while event::poll(Duration::ZERO)? {
+                event::read()?;
+            }
+        }
+    });
+    // Nothing more can be done if this fails.
+    let _ = ratatui::try_restore();
+    result
+}
+
+/// What the background threads report.
+enum News {
+    List(Vec<Item>),
+    Read(Box<Item>),
+    End,
+    /// The round it was asked in, see `App::round`.
+    Statuses(usize, Agent, Report),
+    Failed(String),
+}
+
+/// Asks the agents for statuses until the returned values are dropped.
+fn watch(
+    roots: &Roots,
+    round: usize,
+    tell: &(impl Fn(News) + Clone + Send + 'static),
+) -> [Sender<()>; status::AGENTS.len()] {
+    status::AGENTS.map(|agent| {
+        let (watching, stop) = mpsc::channel();
+        let (roots, tell) = (roots.clone(), tell.clone());
+        thread::spawn(move || {
+            let tell = |report| tell(News::Statuses(round, agent, report));
+            status::watch(agent, &roots, &stop, tell);
+        });
+        watching
+    })
+}
+
+/// Reads all sessions. The first time the list comes at once, then each session with your
+/// messages. Later only the complete list comes: until then the old one stays as it is.
+fn read(roots: &Roots, tell: impl Fn(News) + Sync, first: bool) {
+    let sessions = sources::list(roots);
+    if first {
+        let items = sessions.iter().cloned().map(|s| Item::new(s, None));
+        tell(News::List(items.collect()));
+    }
+    let item = |session: &Session| {
+        let details = sources::load(session);
+        let mut session = session.clone();
+        session.refine(&details);
+        Item::new(session, Some(details.prompts))
+    };
+    if first {
+        sources::at_once(&sessions, |s| tell(News::Read(Box::new(item(s)))));
+    } else {
+        tell(News::List(sources::at_once(&sessions, item)));
+    }
+    tell(News::End);
+}
+
+type Id = (Agent, String);
+
+struct Item {
+    session: Session,
+    /// Your messages, oldest first. `None` until they are read.
+    prompts: Option<Vec<String>>,
+    /// Everything the search looks at, folded.
+    text: Vec<u8>,
+    project: String,
+    /// The folder in a form that can be compared.
+    folder: String,
+}
+
+impl Item {
+    fn new(session: Session, prompts: Option<Vec<String>>) -> Self {
+        let project = match session.cwd.file_name() {
+            Some(name) => name.to_string_lossy().into_owned(),
+            // A drive like `D:\` or no folder at all.
+            None if session.cwd.as_os_str().is_empty() => "(no folder)".to_owned(),
+            None => session.cwd.display().to_string(),
+        };
+        let mut text = format!("{}\n{project}", session.title);
+        for prompt in prompts.iter().flatten() {
+            text.push('\n');
+            text.push_str(prompt);
+        }
+        Self {
+            text: search::fold(&text),
+            folder: comparable(&session.cwd),
+            project,
+            prompts,
+            session,
+        }
+    }
+
+    fn id(&self) -> Id {
+        (self.session.agent, self.session.id.clone())
+    }
+}
+
+/// Windows does not distinguish letter case and slashes in paths.
+fn comparable(folder: &Path) -> String {
+    let folder = folder.to_string_lossy().replace('/', "\\");
+    folder.trim_end_matches('\\').to_lowercase()
+}
+
+enum Row {
+    /// The name of a group and a remark next to it.
+    Project(String, String),
+    /// A position in `App::shown`.
+    Session(usize),
+}
+
+enum Action {
+    Stay,
+    Quit,
+    Open(Box<Command>),
+}
+
+struct App {
+    /// The folder the picker was started in.
+    here: PathBuf,
+    items: Vec<Item>,
+    /// The sessions are still being read.
+    reading: bool,
+    /// How many times the picker has appeared on the screen. Statuses from an earlier time
+    /// are shown until there are new ones, but nothing is decided by them.
+    round: usize,
+    /// What the agents have said last and in which round.
+    reports: HashMap<Agent, (usize, Report)>,
+
+    query: String,
+    agent: usize,
+    only_here: bool,
+    tab: usize,
+    grouped: bool,
+
+    // All of this follows from the fields above, see `refresh`.
+    words: Vec<Vec<u8>>,
+    other_layout: Option<String>,
+    counts: [usize; TABS.len()],
+    shown: Vec<usize>,
+    rows: Vec<Row>,
+
+    /// A position in `shown`.
+    selected: usize,
+    /// The first visible row.
+    top: usize,
+    message: Option<String>,
+    /// The message asks whether to open this session.
+    asked: Option<Id>,
+    /// It asks only because the agent has not said yet which sessions are open.
+    checking: bool,
+
+    /// The Codex session that was opened last, if no other window had it.
+    opened: Option<String>,
+    /// Such sessions after you have left them, and when it was.
+    closed: HashMap<String, Instant>,
+}
+
+impl App {
+    fn new(here: PathBuf) -> Self {
+        Self {
+            here,
+            items: Vec::new(),
+            reading: true,
+            round: 0,
+            reports: HashMap::new(),
+            query: String::new(),
+            agent: 0,
+            only_here: false,
+            tab: 0,
+            grouped: true,
+            words: Vec::new(),
+            other_layout: None,
+            counts: [0; TABS.len()],
+            shown: Vec::new(),
+            rows: Vec::new(),
+            selected: 0,
+            top: 0,
+            message: None,
+            asked: None,
+            checking: false,
+            opened: None,
+            closed: HashMap::new(),
+        }
+    }
+
+    fn run(
+        &mut self,
+        terminal: &mut DefaultTerminal,
+        news: &Receiver<News>,
+        bell: &Bell,
+    ) -> io::Result<Option<Command>> {
+        loop {
+            terminal.draw(|frame| self.draw(frame.buffer_mut()))?;
+            // The age of sessions changes even if nothing else does.
+            let redraw = Instant::now() + Duration::from_secs(20);
+            while !self.hear(news) && !event::poll(Duration::ZERO)? {
+                let left = redraw.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                bell.wait(left)?;
+            }
+            let mut action = self.go_on();
+            // All keys at once: a held key must not lag behind.
+            while matches!(action, Action::Stay) && event::poll(Duration::ZERO)? {
+                if let Event::Key(key) = event::read()? {
+                    action = self.key(key);
+                }
+            }
+            match action {
+                Action::Stay => {}
+                Action::Quit => return Ok(None),
+                Action::Open(command) => return Ok(Some(*command)),
+            }
+        }
+    }
+
+    /// Takes in what the background threads have found. Returns whether anything changed.
+    fn hear(&mut self, news: &Receiver<News>) -> bool {
+        let current = self.current().map(Item::id);
+        let mut changed = false;
+        for news in news.try_iter() {
+            match news {
+                News::Statuses(round, agent, mut report) => {
+                    if round != self.round {
+                        continue;
+                    }
+                    if agent == Agent::Codex && report.answered {
+                        self.leave_out_closed(&mut report);
+                    }
+                    let new = (round, report);
+                    if self.reports.get(&agent) == Some(&new) {
+                        continue;
+                    }
+                    self.reports.insert(agent, new);
+                }
+                News::List(items) => self.items = items,
+                News::Read(item) => {
+                    let id = item.id();
+                    if let Some(old) = self.items.iter_mut().find(|old| old.id() == id) {
+                        *old = *item;
+                    }
+                }
+                News::End => self.reading = false,
+                News::Failed(reason) => {
+                    self.reading = false;
+                    // The first failure is the cause of the others.
+                    self.message.get_or_insert(reason);
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            self.items.sort_by_key(|i| Reverse(i.session.updated));
+            self.refresh();
+            // The selection stays on its session even if the session has moved.
+            let place = current.and_then(|id| {
+                let mut shown = self.shown.iter();
+                shown.position(|&i| self.items[i].id() == id)
+            });
+            self.select(place.unwrap_or(self.selected));
+        }
+        changed
+    }
+
+    /// The agent has ended and the picker is back.
+    fn came_back(&mut self) {
+        let opened = self.opened.take();
+        self.closed.extend(opened.map(|id| (id, Instant::now())));
+    }
+
+    /// Codex still reports the sessions you have just left here as ready. They are closed, unless
+    /// something happens in them.
+    fn leave_out_closed(&mut self, report: &mut Report) {
+        self.closed.retain(|id, at| {
+            let open = report.open.get(id);
+            let is_ready = open.is_some_and(|open| open.status == Some(Status::Ready));
+            let is_left = is_ready && at.elapsed() < CODEX_KEEPS;
+            if is_left {
+                report.open.remove(id);
+            }
+            is_left
+        });
+    }
+
+    /// `None` if the status is not known.
+    fn status(&self, session: &Session) -> Option<Status> {
+        let (_, report) = self.reports.get(&session.agent)?;
+        report.status(&session.id)
+    }
+
+    /// Whether the agent has said in this round which sessions are open.
+    /// There is nothing to wait for if it never does.
+    fn heard(&self, agent: Agent) -> bool {
+        let last = self.reports.get(&agent);
+        !status::AGENTS.contains(&agent) || last.is_some_and(|(round, _)| *round == self.round)
+    }
+
+    /// Rebuilds the list from the sessions and the filters.
+    fn refresh(&mut self) {
+        let agent = AGENTS[self.agent];
+        let found = |words: &[Vec<u8>]| -> Vec<usize> {
+            let fits = |item: &Item| {
+                agent.is_none_or(|agent| agent == item.session.agent)
+                    && words.iter().all(|word| search::has(&item.text, word))
+            };
+            (0..self.items.len())
+                .filter(|&i| fits(&self.items[i]))
+                .collect()
+        };
+        self.words = search::words(&self.query);
+        self.other_layout = None;
+        let mut shown = found(&self.words);
+        if shown.is_empty() {
+            for query in search::other_layouts(&self.query) {
+                let words = search::words(&query);
+                shown = found(&words);
+                if !shown.is_empty() {
+                    self.words = words;
+                    self.other_layout = Some(query);
+                    break;
+                }
+            }
+        }
+
+        let here = comparable(&self.here);
+        let items = &self.items;
+        shown.retain(|&i| !self.only_here || items[i].folder == here);
+        let is_in = |tab: usize, i: usize| {
+            let status = TABS[tab].1;
+            status.is_none() || self.status(&items[i].session) == status
+        };
+        let counts = array::from_fn(|tab| shown.iter().filter(|&&i| is_in(tab, i)).count());
+        shown.retain(|&i| is_in(self.tab, i));
+        self.counts = counts;
+
+        self.rows.clear();
+        if self.grouped {
+            // The current folder goes first, the others by their newest session.
+            let mut folders = vec![&here];
+            for &i in &shown {
+                if !folders.contains(&&items[i].folder) {
+                    folders.push(&items[i].folder);
+                }
+            }
+            shown.sort_by_key(|&i| folders.iter().position(|f| **f == items[i].folder));
+        }
+        for (n, &i) in shown.iter().enumerate() {
+            let item = &items[i];
+            let new_group = n == 0 || items[shown[n - 1]].folder != item.folder;
+            if self.grouped && new_group {
+                let same_name = |&other: &usize| {
+                    items[other].project == item.project && items[other].folder != item.folder
+                };
+                let remark = if item.folder == here {
+                    "(current)".to_owned()
+                } else if shown.iter().any(same_name) {
+                    short(&item.session.cwd)
+                } else {
+                    String::new()
+                };
+                self.rows.push(Row::Project(item.project.clone(), remark));
+            }
+            self.rows.push(Row::Session(n));
+        }
+        self.shown = shown;
+    }
+
+    /// After a change of filters the selection starts from the top.
+    fn filter(&mut self) {
+        self.refresh();
+        self.selected = 0;
+        self.top = 0;
+    }
+
+    fn select(&mut self, n: usize) {
+        self.selected = n.min(self.shown.len().saturating_sub(1));
+    }
+
+    fn current(&self) -> Option<&Item> {
+        self.shown.get(self.selected).map(|&i| &self.items[i])
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Action {
+        if key.kind == KeyEventKind::Release {
+            return Action::Stay;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shortcut = match key.code {
+            // AltGr is reported as Ctrl+Alt, but it types characters.
+            KeyCode::Char(c) if ctrl && !alt => Some(search::latin_key(c)),
+            _ => None,
+        };
+        let asked = self.asked.take();
+        let had_message = self.message.take().is_some();
+        match (key.code, shortcut) {
+            (_, Some('c')) => return Action::Quit,
+            (KeyCode::Enter, _) => return self.open(asked),
+            (KeyCode::Up, _) | (_, Some('p')) => self.select(self.selected.saturating_sub(1)),
+            (KeyCode::Down, _) | (_, Some('n')) => self.select(self.selected + 1),
+            (KeyCode::PageUp, _) => self.select(self.selected.saturating_sub(PAGE)),
+            (KeyCode::PageDown, _) => self.select(self.selected + PAGE),
+            (KeyCode::Left, _) => {
+                self.tab = (self.tab + TABS.len() - 1) % TABS.len();
+                self.filter();
+            }
+            (KeyCode::Right, _) => {
+                self.tab = (self.tab + 1) % TABS.len();
+                self.filter();
+            }
+            (KeyCode::Tab, _) => {
+                self.only_here = !self.only_here;
+                self.filter();
+            }
+            (KeyCode::BackTab, _) => {
+                self.agent = (self.agent + 1) % AGENTS.len();
+                self.filter();
+            }
+            (_, Some('g')) => {
+                self.grouped = !self.grouped;
+                self.filter();
+            }
+            // Esc undoes one thing at a time: the message, the search, the picker itself.
+            (KeyCode::Esc, _) if had_message => {}
+            (KeyCode::Esc, _) if self.query.is_empty() => return Action::Quit,
+            (KeyCode::Esc, _) => {
+                self.query.clear();
+                self.filter();
+            }
+            (KeyCode::Backspace, _) => {
+                if self.query.pop().is_some() {
+                    self.filter();
+                }
+            }
+            (KeyCode::Char(c), None) if ctrl == alt => {
+                self.query.push(c);
+                self.filter();
+            }
+            _ => {}
+        }
+        Action::Stay
+    }
+
+    fn open(&mut self, asked: Option<Id>) -> Action {
+        let Some(&i) = self.shown.get(self.selected) else {
+            return Action::Stay;
+        };
+        let id = self.items[i].id();
+        if asked.as_ref() != Some(&id)
+            && let Some(question) = self.question(&id)
+        {
+            self.message = Some(question);
+            self.checking = !self.heard(id.0);
+            self.asked = Some(id);
+            return Action::Stay;
+        }
+        let is_closed =
+            self.heard(id.0) && self.status(&self.items[i].session) == Some(Status::Inactive);
+        self.opened = (id.0 == Agent::Codex && is_closed).then_some(id.1);
+        let item = &mut self.items[i];
+        if item.prompts.is_none() {
+            // The quick list may not know the last folder of the session.
+            let details = sources::load(&item.session);
+            item.session.refine(&details);
+        }
+        match launch::command(&item.session) {
+            Ok(command) => Action::Open(Box::new(command)),
+            Err(message) => {
+                self.message = Some(message);
+                Action::Stay
+            }
+        }
+    }
+
+    /// What to ask before a session is opened, if anything.
+    fn question(&self, (agent, id): &Id) -> Option<String> {
+        if !self.heard(*agent) {
+            let question = "Checking whether this session is already open…\n\
+                Enter: open without checking   Esc: cancel";
+            return Some(question.to_owned());
+        }
+        let (_, report) = self.reports.get(agent)?;
+        let open = report.open.get(id)?;
+        if open.asleep {
+            return None;
+        }
+        let state = match open.status {
+            Some(status) => format!("({})", status.name()),
+            None => "in another program".to_owned(),
+        };
+        Some(format!(
+            "This session is already open {state}.\nEnter: open anyway   Esc: cancel"
+        ))
+    }
+
+    /// Opens the session that was waiting for the answer of its agent.
+    fn go_on(&mut self) -> Action {
+        let heard = matches!(&self.asked, Some((agent, _)) if self.heard(*agent));
+        if !self.checking || !heard {
+            return Action::Stay;
+        }
+        self.message = None;
+        let asked = self.asked.take();
+        // With its new status the session may have left the tab.
+        if self.current().map(Item::id) != asked {
+            return Action::Stay;
+        }
+        self.open(None)
+    }
+
+    fn draw(&mut self, buf: &mut Buffer) {
+        let Rect { width, height, .. } = buf.area;
+        let wide = width >= PREVIEW_FROM;
+        // The width of the list and of the preview, without the frame.
+        let (left, right) = if wide {
+            let left = width * 3 / 5;
+            (left, width - 3 - left)
+        } else {
+            (width.saturating_sub(2), 0)
+        };
+        let rows = height.saturating_sub(OTHER_ROWS);
+
+        put(buf, 0, 0, width, self.header(width.into()));
+        put(buf, 0, 1, width, self.tabs(wide));
+        for (y, [start, middle, end]) in [
+            (2, ["┌", "┬", "┐"]),
+            (4, ["├", "┼", "┤"]),
+            (5 + rows, ["└", "┴", "┘"]),
+        ] {
+            let mut rule = format!("{start}{}", "─".repeat(left.into()));
+            if wide {
+                rule = rule + middle + &"─".repeat(right.into());
+            }
+            put(buf, 0, y, width, Line::styled(rule + end, FRAME));
+        }
+        for y in (3..4).chain(5..5 + rows) {
+            for x in [0, left + 1, width.saturating_sub(1)] {
+                put(buf, x, y, 1, Line::styled("│", FRAME));
+            }
+        }
+        put(buf, 1, 3, left, self.search_line(left.into()));
+
+        self.scroll(rows.into());
+        for (y, row) in (5..5 + rows).zip(self.rows.iter().skip(self.top)) {
+            let line = match row {
+                Row::Project(name, remark) => {
+                    let mut line = vec![Span::raw(" ")];
+                    line.extend(self.marked(name, Style::new().bold()));
+                    if !remark.is_empty() {
+                        line.push(Span::styled(format!("  {remark}"), DIM));
+                    }
+                    let mut line = Line::from(line);
+                    // To the end of the column with the ages.
+                    let rest = usize::from(left).saturating_sub(line.width() + 2);
+                    line.push_span(Span::styled(format!(" {}", "─".repeat(rest)), FRAME));
+                    line
+                }
+                Row::Session(n) => self.session_line(*n, left.into()),
+            };
+            put(buf, 1, y, left, line);
+        }
+        if self.rows.is_empty() && rows > 0 {
+            let text = if self.reading {
+                " reading sessions…"
+            } else {
+                " nothing found"
+            };
+            put(buf, 1, 5, left, Line::styled(text, DIM));
+        }
+
+        if let (true, Some(item)) = (wide, self.current()) {
+            let lines = self.preview(item, usize::from(right - 2), rows.into());
+            for (y, line) in (5..5 + rows).zip(lines) {
+                put(buf, left + 3, y, right - 2, line);
+            }
+        }
+        for (y, line) in (6 + rows..height).zip(self.footer(width.into())) {
+            put(buf, 0, y, width, line);
+        }
+    }
+
+    /// Keeps the selected session on the screen, together with the project above it.
+    fn scroll(&mut self, height: usize) {
+        let selected = |row: &Row| matches!(row, Row::Session(n) if *n == self.selected);
+        let row = self.rows.iter().position(selected).unwrap_or(0);
+        if row < self.top + 1 {
+            self.top = row.saturating_sub(1);
+        }
+        if row >= self.top + height {
+            self.top = row + 1 - height.min(row + 1);
+        }
+        self.top = self.top.min(self.rows.len().saturating_sub(height));
+    }
+
+    fn header(&self, width: usize) -> Line<'static> {
+        let scope = if self.only_here {
+            "this folder"
+        } else {
+            "all projects"
+        };
+        let agent = AGENTS[self.agent].map_or("all", Agent::name);
+        let name = " simplePicker  ";
+        let filters = format!("  {scope} · agent: {agent} ");
+        let room = width.saturating_sub(text_width(name) + text_width(&filters));
+        let here = fit_end(&short(&self.here), room);
+        let gap = " ".repeat(room.saturating_sub(text_width(&here)));
+        Line::from(vec![name.bold(), Span::styled(here + &gap + &filters, DIM)])
+    }
+
+    fn tabs(&self, wide: bool) -> Line<'static> {
+        let mut line = Vec::new();
+        for (n, (name, _)) in TABS.iter().enumerate() {
+            let name = match *name {
+                "Needs you" if !wide => "Needs",
+                name => name,
+            };
+            let tab = Span::raw(format!(" {name} {} ", self.counts[n]));
+            line.push(" ".into());
+            line.push(if n == self.tab {
+                tab.bold().reversed()
+            } else {
+                tab.fg(DIM)
+            });
+        }
+        Line::from(line)
+    }
+
+    fn search_line(&self, width: usize) -> Line<'static> {
+        let query = fit_end(&self.query, width.saturating_sub(4));
+        let mut line = vec![
+            Span::styled(" › ", GREEN),
+            query.bold(),
+            Span::styled("█", DIM),
+        ];
+        if self.query.is_empty() {
+            line.push(Span::styled(" search: title, project, your messages", DIM));
+        }
+        if let Some(query) = &self.other_layout {
+            line.push(Span::styled(format!("  layout: {query}"), YELLOW));
+        }
+        Line::from(line)
+    }
+
+    fn session_line(&self, n: usize, width: usize) -> Line<'static> {
+        let item = &self.items[self.shown[n]];
+        let (base, faint, marker) = if n == self.selected {
+            (SELECTED, SELECTED, "▎ ")
+        } else {
+            (Style::new(), Style::new().fg(DIM), "  ")
+        };
+        let agent = item.session.agent;
+        let mut line = vec![
+            Span::styled(marker, base),
+            circle(self.status(&item.session)),
+            Span::raw(" "),
+            Span::styled(format!("{:<7}", agent.name()), agent_color(agent)),
+        ];
+        // Then the title, the project if there are no groups, and the age.
+        let project = if self.grouped { 0 } else { 13 };
+        let room = width.saturating_sub(11 + project + 5);
+        line.extend(self.cell(&item.session.title, room, base));
+        if !self.grouped {
+            line.push(Span::raw(" "));
+            line.extend(self.cell(&item.project, 12, faint));
+        }
+        let age = age(item.session.updated);
+        line.push(Span::styled(format!("{age:>4} "), faint));
+        Line::from(line).style(base)
+    }
+
+    /// A text of exactly this width: cut or followed by spaces.
+    fn cell(&self, text: &str, width: usize, style: Style) -> Vec<Span<'static>> {
+        let text = fit(text, width);
+        let gap = width.saturating_sub(text_width(&text));
+        let mut cell = self.marked(&text, style);
+        cell.push(Span::raw(" ".repeat(gap)));
+        cell
+    }
+
+    fn preview(&self, item: &Item, width: usize, rows: usize) -> Vec<Line<'static>> {
+        let session = &item.session;
+        let mut about = Vec::new();
+        if let Some(status) = self.status(session) {
+            let name = format!(" {}", status.name());
+            about.push(circle(Some(status)));
+            about.push(Span::styled(name, status_color(status)));
+            about.push(Span::styled(" · ", DIM));
+        }
+        let agent = session.agent;
+        about.push(Span::styled(agent.name(), agent_color(agent)));
+
+        let field = |name: &'static str, value: String| {
+            Line::from(vec![Span::styled(format!("{name:<8}"), DIM), value.into()])
+        };
+        let report = self.reports.get(&session.agent);
+        let open = report.and_then(|(_, report)| report.open.get(&session.id));
+        let reason = open.and_then(|open| open.reason.as_deref());
+        let room = width.saturating_sub(8);
+        let branch = session.branch.as_deref().unwrap_or("-");
+        let updated = match age(session.updated) {
+            now if now == "now" => now,
+            age => format!("{age} ago"),
+        };
+        let mut lines = self.excerpt(&session.title, width, usize::MAX, Style::new().bold());
+        lines.extend([Line::from(about), Line::default()]);
+        lines.extend(reason.map(|reason| field("reason", fit(reason, room)).fg(YELLOW)));
+        lines.extend([
+            field("folder", fit_end(&short(&session.cwd), room)),
+            field("branch", fit(branch, room)),
+            field("updated", updated),
+            Line::default(),
+        ]);
+        if let Some((prompt, last)) = self.prompt(item) {
+            let name = if last {
+                "last prompt"
+            } else {
+                "earlier prompt"
+            };
+            lines.push(Line::styled(name, DIM));
+            let rows = rows.saturating_sub(lines.len());
+            lines.extend(self.excerpt(prompt, width, rows, Style::new()));
+        }
+        lines
+    }
+
+    /// As much of a text as fits, with the first match in it.
+    fn excerpt(&self, text: &str, width: usize, rows: usize, style: Style) -> Vec<Line<'static>> {
+        let text = text.replace('\t', "    ");
+        let found = search::matches(&text, &self.words);
+        let lines = wrap(&text, width);
+        let mut starts = lines.iter().cloned();
+        let skip = match starts.position(|line| found[line].contains(&true)) {
+            // The match is too far down: start a little above it.
+            Some(first) if first >= rows => first - rows / 3,
+            _ => 0,
+        };
+        let lines = lines.into_iter().skip(skip).take(rows);
+        lines
+            .map(|line| Line::from(highlight(&text[line.clone()], &found[line], style)))
+            .collect()
+    }
+
+    /// The message to show and whether it is the last one. An earlier one is shown
+    /// if only it has the words that are not in the title or the project.
+    fn prompt<'a>(&self, item: &'a Item) -> Option<(&'a str, bool)> {
+        let prompts = item.prompts.as_ref()?;
+        let title = search::fold(&format!("{}\n{}", item.session.title, item.project));
+        let mut words = self.words.clone();
+        words.retain(|word| !search::has(&title, word));
+        let score = |prompt: &str| {
+            let is_in = |word: &&Vec<u8>| search::has(&search::fold(prompt), word);
+            words.iter().filter(is_in).count()
+        };
+        let prompts = prompts.iter().enumerate();
+        let last = prompts.len();
+        // Of equal ones this takes the last.
+        let (n, prompt) = prompts.max_by_key(|(_, prompt)| score(prompt))?;
+        Some((prompt, n + 1 == last))
+    }
+
+    fn marked(&self, text: &str, style: Style) -> Vec<Span<'static>> {
+        highlight(text, &search::matches(text, &self.words), style)
+    }
+
+    fn footer(&self, width: usize) -> Vec<Line<'static>> {
+        if let Some(message) = &self.message {
+            return wrap(message, width.saturating_sub(2))
+                .into_iter()
+                .map(|line| Line::styled(format!(" {}", &message[line]), YELLOW))
+                .collect();
+        }
+        let keys = |keys: &[(&'static str, &'static str)]| {
+            let mut line = vec![Span::raw(" ")];
+            for (key, name) in keys {
+                line.push(key.bold());
+                line.push(Span::styled(format!(" {name}  "), DIM));
+            }
+            Line::from(line)
+        };
+        let esc = if self.query.is_empty() {
+            "quit"
+        } else {
+            "clear"
+        };
+        let group = if self.grouped {
+            "group: project"
+        } else {
+            "group: none"
+        };
+        vec![
+            keys(&[
+                ("↑↓", "move"),
+                ("Enter", "resume"),
+                ("Tab", "scope"),
+                ("Shift+Tab", "agent"),
+                ("Esc", esc),
+            ]),
+            keys(&[("←→", "status"), ("^G", group)]),
+        ]
+    }
+}
+
+/// Draws one line, whatever does not fit is cut.
+fn put(buf: &mut Buffer, x: u16, y: u16, width: u16, line: Line) {
+    line.render(Rect::new(x, y, width, 1).intersection(buf.area), buf);
+}
+
+fn text_width(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+/// Colors the matches in a text. `found` tells for every byte whether it belongs to one.
+fn highlight(text: &str, found: &[bool], style: Style) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for end in 1..=text.len() {
+        if end == text.len() || found[end] != found[start] {
+            let style = if found[start] {
+                style.patch(MATCH)
+            } else {
+                style
+            };
+            spans.push(Span::styled(text[start..end].to_owned(), style));
+            start = end;
+        }
+    }
+    spans
+}
+
+/// Breaks a text into lines of limited width, between words if possible.
+fn wrap(text: &str, width: usize) -> Vec<Range<usize>> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    // Where the line can be broken: after a space, but not after the ones it starts with.
+    let mut space = None;
+    let mut blank = true;
+    for (i, c) in text.char_indices() {
+        if c == '\n' {
+            lines.push(start..i);
+            (start, used, space, blank) = (i + 1, 0, None, true);
+            continue;
+        }
+        let cells = text_width(&text[i..i + c.len_utf8()]);
+        if c == ' ' {
+            // Spaces may stick out at the end of a line: they are not visible there.
+            if !blank {
+                space = Some(i + 1);
+            }
+        } else {
+            if used + cells > width {
+                let end = space.take().unwrap_or(i);
+                lines.push(start..end);
+                start = end;
+                used = text_width(&text[start..i]);
+            }
+            blank = false;
+        }
+        used += cells;
+    }
+    lines.push(start..text.len());
+    lines
+}
+
+/// Cuts a text to the width.
+fn fit(text: &str, width: usize) -> String {
+    if text_width(text) <= width {
+        return text.to_owned();
+    }
+    let mut cut = String::new();
+    let mut left = width.saturating_sub(1);
+    for character in Span::raw(text).styled_graphemes(Style::new()) {
+        let cells = text_width(character.symbol);
+        if cells > left {
+            break;
+        }
+        left -= cells;
+        cut.push_str(character.symbol);
+    }
+    cut + "…"
+}
+
+/// The same, but cuts the beginning: the end of a path says more.
+fn fit_end(text: &str, width: usize) -> String {
+    let backwards: String = text.chars().rev().collect();
+    fit(&backwards, width).chars().rev().collect()
+}
+
+/// `C:\Users\me\dev` → `~\dev`.
+fn short(path: &Path) -> String {
+    let in_home = env::home_dir().and_then(|home| {
+        let rest = path.strip_prefix(home).ok()?;
+        let path: PathBuf = Path::new("~").iter().chain(rest).collect();
+        Some(path.display().to_string())
+    });
+    in_home.unwrap_or_else(|| path.display().to_string())
+}
+
+fn age(time: SystemTime) -> String {
+    let passed = SystemTime::now().duration_since(time).unwrap_or_default();
+    let minutes = passed.as_secs() / 60;
+    let (hours, days) = (minutes / 60, minutes / 60 / 24);
+    match (days, hours, minutes) {
+        (0, 0, 0) => "now".to_owned(),
+        (0, 0, _) => format!("{minutes}m"),
+        (0, _, _) => format!("{hours}h"),
+        (1..7, _, _) => format!("{days}d"),
+        _ => format!("{}w", days / 7),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use ratatui::buffer::Cell;
+    use ratatui::style::Modifier;
+
+    use super::*;
+    use crate::session::Log;
+    use crate::sources::{TempDir, fixture};
+    use crate::status::Open;
+
+    const HERE: &str = r"C:\dev\simplePicker";
+    const DAY: u64 = 24 * 60;
+
+    /// A made-up session, last active some minutes ago.
+    fn item(agent: Agent, folder: &str, minutes: u64, title: &str, prompts: &[&str]) -> Item {
+        let session = Session {
+            agent,
+            id: format!("{title}-{minutes}"),
+            title: title.to_owned(),
+            cwd: PathBuf::from(folder),
+            branch: None,
+            updated: SystemTime::now() - Duration::from_secs(minutes * 60 + 5),
+            logs: Vec::new(),
+        };
+        Item::new(
+            session,
+            Some(prompts.iter().map(|p| (*p).to_owned()).collect()),
+        )
+    }
+
+    /// No session is open.
+    fn app(items: Vec<Item>) -> App {
+        let mut app = App::new(PathBuf::from(HERE));
+        app.reading = false;
+        app.items = items;
+        app.items.sort_by_key(|i| Reverse(i.session.updated));
+        app.filter();
+        tell(&mut app, Agent::Claude, &[]);
+        tell(&mut app, Agent::Codex, &[]);
+        app
+    }
+
+    /// The agent says which sessions are open. Without a status it does not know what they do.
+    fn tell(app: &mut App, agent: Agent, open: &[(&str, Option<Status>)]) -> bool {
+        let open = open.iter().map(|&(id, status)| {
+            let reason = (status == Some(Status::NeedsYou)).then(|| "permission prompt".to_owned());
+            let open = Open {
+                status,
+                reason,
+                asleep: false,
+            };
+            (id.to_owned(), open)
+        });
+        let report = Report {
+            answered: true,
+            open: open.collect(),
+        };
+        hear(app, News::Statuses(app.round, agent, report))
+    }
+
+    fn hear(app: &mut App, report: News) -> bool {
+        let (sender, news) = mpsc::channel();
+        sender.send(report).unwrap();
+        app.hear(&news)
+    }
+
+    /// The sessions from the mock-up.
+    fn mock_up() -> App {
+        use Agent::{Agy, Claude, Codex};
+        use Status::{Inactive, NeedsYou, Ready, Working};
+        #[rustfmt::skip]
+        let sessions = [
+            (Claude, Some(Working), "simplePicker", 4, "Ядра на asm!: find_byte и find_substr", "напиши find_byte на AVX2 и тест на границе страницы, потом поиск подстроки"),
+            (Codex, Some(Ready), "simplePicker", 2 * 60, "Parser for rollout files", "разбери session_meta и достань cwd из первой строки"),
+            (Agy, None, "simplePicker", DAY, "TUI layout: две панели", "сделай превью справа, а в узком окне прячь его"),
+            (Claude, Some(Inactive), "simplePicker", 2 * DAY, "Запуск .cmd на Windows", "codex стоит через npm, Command::new его не находит, ещё проверь Ctrl+C"),
+            (Claude, Some(NeedsYou), "shop-api", 35, "Fix auth middleware", "auth падает с 401 после обновления токена, найди почему"),
+            (Codex, Some(Inactive), "shop-api", DAY + 1, "Миграция таблицы orders", "добавь индекс и проверь, что миграция откатывается"),
+            (Agy, None, "labs", 3 * DAY, "Лабораторна: комп’ютерні мережі", "поясни маршрутизацію і комп'ютерні підмережі на прикладі"),
+            (Claude, Some(Inactive), "labs", 5 * DAY, "Симплекс-метод, звіт", "перевір опорний план і ще раз перерахуй оцінки"),
+            (Codex, Some(Inactive), "dotfiles", 6 * DAY, "PowerShell profile cleanup", "профиль грузится две секунды, ускорь"),
+            (Claude, Some(Inactive), "bot", 7 * DAY, "Телеграм-бот: очередь задач", "сообщения теряются при перезапуске, нужна очередь"),
+            (Agy, None, "bot", 14 * DAY, "Поиск по логам", "сделай поиск по логам без регулярок, asm не нужен"),
+            (Codex, Some(Working), "game", 8, "Sprite batching", "fps проседает при 2000 спрайтах"),
+        ];
+        let items = sessions.map(|(agent, _, project, minutes, title, prompt)| {
+            let folder = format!(r"C:\dev\{project}");
+            let mut item = item(agent, &folder, minutes, title, &[prompt]);
+            item.session.branch = (project != "labs").then(|| "main".to_owned());
+            item
+        });
+        let ids = items.each_ref().map(|item| item.session.id.clone());
+        let mut app = app(items.into());
+        for agent in [Claude, Codex] {
+            let open = sessions.iter().zip(&ids);
+            let open = open.filter(|((a, status, ..), _)| *a == agent && *status != Some(Inactive));
+            let open: Vec<_> = open
+                .map(|((_, status, ..), id)| (id.as_str(), *status))
+                .collect();
+            tell(&mut app, agent, &open);
+        }
+        app
+    }
+
+    fn draw(app: &mut App, width: u16, height: u16) -> Buffer {
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
+        app.draw(&mut buf);
+        buf
+    }
+
+    fn screen(app: &mut App, width: u16, height: u16) -> String {
+        let buf = draw(app, width, height);
+        let row = |row: &[Cell]| {
+            let row: String = row.iter().map(Cell::symbol).collect();
+            row.trim_end().to_owned()
+        };
+        let rows = buf.content().chunks(width.max(1).into());
+        rows.map(row).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The first cell of a text on the screen.
+    fn cell<'a>(buf: &'a Buffer, text: &str) -> &'a Cell {
+        for row in buf.content().chunks(buf.area.width.into()) {
+            for x in 0..row.len() {
+                let rest: String = row[x..].iter().map(Cell::symbol).collect();
+                if rest.starts_with(text) {
+                    return &row[x];
+                }
+            }
+        }
+        panic!("{text:?} is not on the screen");
+    }
+
+    /// Everything on the screen that is highlighted as a match.
+    fn highlighted(app: &mut App) -> String {
+        let buf = draw(app, 100, 30);
+        let cells = buf.content().iter().filter(|c| Some(c.bg) == MATCH.bg);
+        cells.map(Cell::symbol).collect()
+    }
+
+    fn press(app: &mut App, code: KeyCode) -> Action {
+        app.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn ctrl(app: &mut App, c: char) -> Action {
+        app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+    }
+
+    fn write(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    fn selected(app: &App) -> &str {
+        app.current().map_or("", |item| &item.session.title)
+    }
+
+    /// The names of the groups and the first words of the titles.
+    fn listed(app: &App) -> Vec<String> {
+        let row = |row: &Row| match row {
+            Row::Project(name, remark) => format!("# {name} {remark}").trim_end().to_owned(),
+            Row::Session(n) => {
+                let title = &app.items[app.shown[*n]].session.title;
+                title.split(' ').next().unwrap().to_owned()
+            }
+        };
+        app.rows.iter().map(row).collect()
+    }
+
+    #[test]
+    fn looks_like_the_mock_up() {
+        let wide = r"
+ simplePicker  C:\dev\simplePicker                                        all projects · agent: all
+  All 12   Needs you 1   Working 2   Ready 1   Inactive 5
+┌────────────────────────────────────────────────────────────┬─────────────────────────────────────┐
+│ › █ search: title, project, your messages                  │                                     │
+├────────────────────────────────────────────────────────────┼─────────────────────────────────────┤
+│ simplePicker  (current) ────────────────────────────────── │ Ядра на asm!: find_byte и           │
+│▎ ● claude Ядра на asm!: find_byte и find_substr         4m │ find_substr                         │
+│  ● codex  Parser for rollout files                      2h │ ● working · claude                  │
+│    agy    TUI layout: две панели                        1d │                                     │
+│  ○ claude Запуск .cmd на Windows                        2d │ folder  C:\dev\simplePicker         │
+│ game ───────────────────────────────────────────────────── │ branch  main                        │
+│  ● codex  Sprite batching                               8m │ updated 4m ago                      │
+│ shop-api ───────────────────────────────────────────────── │                                     │
+│  ● claude Fix auth middleware                          35m │ last prompt                         │
+│  ○ codex  Миграция таблицы orders                       1d │ напиши find_byte на AVX2 и тест на  │
+│ labs ───────────────────────────────────────────────────── │ границе страницы, потом поиск       │
+│    agy    Лабораторна: комп’ютерні мережі               3d │ подстроки                           │
+│  ○ claude Симплекс-метод, звіт                          5d │                                     │
+└────────────────────────────────────────────────────────────┴─────────────────────────────────────┘
+ ↑↓ move  Enter resume  Tab scope  Shift+Tab agent  Esc quit
+ ←→ status  ^G group: project";
+        assert_eq!(
+            screen(&mut mock_up(), 100, 21),
+            wide.trim_start_matches('\n')
+        );
+
+        // A narrow window has no preview. Without groups each session has its project.
+        let mut app = mock_up();
+        ctrl(&mut app, 'g');
+        let narrow = r"
+ simplePicker  C:\dev\simplePicker  all projects · agent: all
+  All 12   Needs 1   Working 2   Ready 1   Inactive 5
+┌────────────────────────────────────────────────────────────┐
+│ › █ search: title, project, your messages                  │
+├────────────────────────────────────────────────────────────┤
+│▎ ● claude Ядра на asm!: find_byte и find… simplePicker  4m │
+│  ● codex  Sprite batching                 game          8m │
+│  ● claude Fix auth middleware             shop-api     35m │
+│  ● codex  Parser for rollout files        simplePicker  2h │
+│    agy    TUI layout: две панели          simplePicker  1d │
+└────────────────────────────────────────────────────────────┘
+ ↑↓ move  Enter resume  Tab scope  Shift+Tab agent  Esc quit
+ ←→ status  ^G group: none";
+        assert_eq!(screen(&mut app, 62, 13), narrow.trim_start_matches('\n'));
+    }
+
+    #[test]
+    fn has_the_colors_of_the_mock_up() {
+        let mut app = mock_up();
+        write(&mut app, "и");
+        let buf = draw(&mut app, 100, 28);
+        let color = |text| cell(&buf, text).fg;
+        assert_eq!(color("● claude Ядра"), GREEN);
+        assert_eq!(color("● claude Fix"), YELLOW);
+        assert_eq!(color("● codex  Parser"), BLUE);
+        assert_eq!(color("○ codex  Миграция"), GRAY);
+        assert_eq!(color("● working"), GREEN);
+        assert_eq!(color("claude Fix"), agent_color(Agent::Claude));
+        assert_eq!(color("codex  Parser"), agent_color(Agent::Codex));
+        assert_eq!(color("agy    TUI"), agent_color(Agent::Agy));
+        assert_eq!(color("35m"), DIM);
+
+        let background = |text| Some(cell(&buf, text).bg);
+        for text in [
+            "▎ ●",
+            "● claude Ядра",
+            "Ядра на asm!: find_byte и find",
+            " 4m ",
+        ] {
+            assert_eq!(background(text), SELECTED.bg, "{text}");
+        }
+        assert_eq!(background("и find_substr"), MATCH.bg);
+        assert_eq!(background("Fix"), Some(Color::Reset));
+
+        let active = |text| cell(&buf, text).modifier.contains(Modifier::REVERSED);
+        assert!(active("All "));
+        assert!(!active("Working "));
+    }
+
+    #[test]
+    fn moves_through_the_list() {
+        let mut app = mock_up();
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.selected, 0);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(selected(&app), "Parser for rollout files");
+        ctrl(&mut app, 'n');
+        assert_eq!(app.selected, 2);
+        ctrl(&mut app, 'p');
+        assert_eq!(app.selected, 1);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.selected, 11);
+        press(&mut app, KeyCode::PageDown);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(selected(&app), "Поиск по логам");
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.selected, 1);
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn keeps_the_selection_on_the_screen() {
+        let mut app = mock_up();
+        let is_marked = |app: &mut App| {
+            let screen = screen(app, 62, 13);
+            screen.lines().any(|line| line.starts_with("│▎"))
+        };
+        let down = std::iter::repeat_n(KeyCode::Down, 14);
+        for key in down {
+            press(&mut app, key);
+            assert!(is_marked(&mut app));
+        }
+        // A window that has become larger is filled.
+        assert!(!screen(&mut app, 62, 13).contains("(current)"));
+        assert!(screen(&mut app, 62, 40).contains("(current)"));
+        for key in std::iter::repeat_n(KeyCode::Up, 14) {
+            press(&mut app, key);
+            assert!(is_marked(&mut app));
+        }
+        // The name of the first group is visible again.
+        assert!(screen(&mut app, 62, 13).contains("(current)"));
+    }
+
+    #[test]
+    fn filters_by_status_folder_and_agent() {
+        let mut app = mock_up();
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(listed(&app), ["# shop-api", "Fix"]);
+        assert_eq!(app.selected, 0);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(
+            listed(&app),
+            ["# simplePicker (current)", "Ядра", "# game", "Sprite"]
+        );
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(listed(&app), ["# simplePicker (current)", "Ядра"]);
+        assert_eq!(app.counts, [4, 0, 1, 1, 1]);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
+        assert_eq!((app.tab, app.shown.len()), (0, 12));
+        press(&mut app, KeyCode::Left);
+        assert_eq!((app.tab, app.shown.len()), (4, 5));
+        press(&mut app, KeyCode::Right);
+
+        for (agent, sessions) in [("claude", 5), ("codex", 4), ("agy", 3), ("all", 12)] {
+            press(&mut app, KeyCode::BackTab);
+            assert_eq!(app.shown.len(), sessions);
+            assert!(screen(&mut app, 100, 28).contains(&format!("agent: {agent}")));
+        }
+    }
+
+    #[test]
+    fn groups_by_folder() {
+        let mut app = app(vec![
+            item(Agent::Agy, r"C:\dev\api", 1, "newest", &[]),
+            item(Agent::Agy, r"C:\work\api", 2, "namesake", &[]),
+            item(Agent::Agy, r"D:\", 3, "drive", &[]),
+            item(Agent::Agy, "", 4, "nowhere", &[]),
+            item(Agent::Agy, r"c:/DEV/simplepicker/", 5, "here", &[]),
+            item(Agent::Agy, HERE, 6, "here-too", &[]),
+            item(Agent::Agy, r"c:\dev\API", 7, "older", &[]),
+        ]);
+        #[rustfmt::skip]
+        assert_eq!(listed(&app), [
+            "# simplepicker (current)", "here", "here-too",
+            r"# api C:\dev\api", "newest", "older",
+            r"# api C:\work\api", "namesake",
+            r"# D:\", "drive",
+            "# (no folder)", "nowhere",
+        ]);
+        press(&mut app, KeyCode::Down);
+        ctrl(&mut app, 'g');
+        assert_eq!(selected(&app), "newest");
+        #[rustfmt::skip]
+        assert_eq!(listed(&app), [
+            "newest", "namesake", "drive", "nowhere", "here", "here-too", "older",
+        ]);
+    }
+
+    #[test]
+    fn searches_titles_projects_and_messages() {
+        let mut app = mock_up();
+        press(&mut app, KeyCode::Down);
+        write(&mut app, "ORDERS shopx");
+        assert_eq!(app.shown.len(), 0);
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.query, "ORDERS shop");
+        assert_eq!(listed(&app), ["# shop-api", "Миграция"]);
+        assert_eq!(app.selected, 0);
+        // In the name of the group, in the title and in the preview.
+        assert_eq!(highlighted(&mut app), "shopordersorders");
+
+        // Only in a message, with another kind of apostrophe in the title.
+        press(&mut app, KeyCode::Esc);
+        assert_eq!((app.query.as_str(), app.shown.len()), ("", 12));
+        write(&mut app, "комп'ютер підмереж");
+        assert_eq!(listed(&app), ["# labs", "Лабораторна:"]);
+        assert_eq!(highlighted(&mut app), "комп’ютеркомп’ютеркомп'ютерпідмереж");
+
+        press(&mut app, KeyCode::Esc);
+        write(&mut app, "no such words");
+        assert!(screen(&mut app, 100, 28).contains("│ nothing found "));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn searches_in_another_layout() {
+        let mut app = mock_up();
+        for (typed, meant, found) in [
+            ("фгер", "auth", "Fix"),
+            ("ntktuhfv", "телеграм", "Телеграм-бот:"),
+            ("pdsn", "звіт", "Симплекс-метод,"),
+        ] {
+            write(&mut app, typed);
+            assert_eq!(listed(&app).last().unwrap(), found);
+            assert!(screen(&mut app, 100, 28).contains(&format!("› {typed}█  layout: {meant}")));
+            assert!(highlighted(&mut app).to_lowercase().starts_with(meant));
+            press(&mut app, KeyCode::Esc);
+        }
+        // Words that are found as they are typed stay as they are.
+        write(&mut app, "asm");
+        assert_eq!(app.other_layout, None);
+    }
+
+    #[test]
+    fn shows_the_message_with_the_match() {
+        let prompts = [
+            "first title about parsers",
+            "second about launching",
+            "third\tone",
+        ];
+        let mut app = app(vec![item(Agent::Agy, HERE, 1, "Some title", &prompts)]);
+        let mut preview = |query: &str| {
+            press(&mut app, KeyCode::Esc);
+            write(&mut app, query);
+            let screen = screen(&mut app, 100, 28);
+            let mut lines = screen.lines().skip_while(|line| !line.contains(" prompt "));
+            let mut line = || {
+                let line = lines.next().unwrap().trim_end_matches('│');
+                line.rsplit('│').next().unwrap().trim().to_owned()
+            };
+            (line(), line())
+        };
+        let last = ("last prompt".to_owned(), "third    one".to_owned());
+        assert_eq!(preview("title"), last);
+        assert_eq!(preview("simplepicker"), last);
+        let earlier = |text: &str| ("earlier prompt".to_owned(), text.to_owned());
+        assert_eq!(preview("parsers"), earlier(prompts[0]));
+        assert_eq!(preview("title about"), earlier(prompts[1]));
+        assert_eq!(preview("first some"), earlier(prompts[0]));
+        // The words are in different messages: any of them will do, the newest is better.
+        assert_eq!(preview("parsers third"), last);
+    }
+
+    #[test]
+    fn shows_the_match_in_a_long_message() {
+        for words in (0..40).chain([500]) {
+            let filler = "много разных слов\nи строк ".repeat(words);
+            let prompt = format!(r"{filler}C:\a\very\long\path\with\the\needle\in\it {filler}");
+            let mut app = app(vec![item(Agent::Agy, HERE, 1, "Title", &[&prompt])]);
+            write(&mut app, "needle");
+            assert_eq!(highlighted(&mut app), "needle", "{words}");
+        }
+    }
+
+    /// This folder cannot exist, so nothing is started.
+    const GONE: &str = r"C:\dev\<gone>";
+    const OPENED: &str = r"folder not found: C:\dev\<gone>";
+
+    #[test]
+    fn asks_before_opening_an_open_session() {
+        let mut app = app(vec![
+            item(Agent::Claude, GONE, 1, "open", &[]),
+            item(Agent::Claude, GONE, 2, "closed", &[]),
+        ]);
+        tell(
+            &mut app,
+            Agent::Claude,
+            &[("open-1", Some(Status::Working))],
+        );
+        let question =
+            "\n This session is already open (working).\n Enter: open anyway   Esc: cancel";
+        let error = format!("\n {OPENED}");
+
+        press(&mut app, KeyCode::Enter);
+        let buf = draw(&mut app, 100, 28);
+        assert_eq!(cell(&buf, "This session is").fg, YELLOW);
+        assert!(screen(&mut app, 100, 28).ends_with(question));
+        press(&mut app, KeyCode::Enter);
+        assert!(screen(&mut app, 100, 28).trim_end().ends_with(&error));
+
+        // Any other key takes the question back.
+        for key in [KeyCode::Esc, KeyCode::Up, KeyCode::Backspace] {
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, key);
+            assert!(screen(&mut app, 100, 28).ends_with("group: project"));
+            press(&mut app, KeyCode::Enter);
+            assert!(screen(&mut app, 100, 28).ends_with(question));
+        }
+        // The answer is about the session that was asked about.
+        let both = ["open-1", "closed-2"].map(|id| (id, Some(Status::Working)));
+        tell(&mut app, Agent::Claude, &both);
+        app.selected = 1;
+        press(&mut app, KeyCode::Enter);
+        assert!(screen(&mut app, 100, 28).ends_with(question));
+
+        // A closed one is opened at once.
+        tell(&mut app, Agent::Claude, &both[..1]);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(screen(&mut app, 100, 28).trim_end().ends_with(&error));
+    }
+
+    #[test]
+    fn opens_a_sleeping_session_at_once() {
+        let mut app = app(vec![item(Agent::Claude, GONE, 1, "one", &[])]);
+        let asleep = Open {
+            status: Some(Status::Ready),
+            reason: None,
+            asleep: true,
+        };
+        let report = Report {
+            answered: true,
+            open: HashMap::from([("one-1".to_owned(), asleep)]),
+        };
+        hear(&mut app, News::Statuses(0, Agent::Claude, report));
+        // It waits for you, so it is ready, but it is not open anywhere.
+        assert_eq!(app.counts, [1, 0, 0, 1, 0]);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.message.as_deref(), Some(OPENED));
+    }
+
+    #[test]
+    fn follows_the_statuses() {
+        let mut app = app(vec![
+            item(Agent::Claude, HERE, 1, "one", &["message"]),
+            item(Agent::Claude, HERE, 2, "two", &["message"]),
+            item(Agent::Codex, HERE, 3, "three", &["message"]),
+            item(Agent::Agy, HERE, 4, "four", &["message"]),
+        ]);
+        let circles = |app: &mut App| -> String {
+            let buf = draw(app, 100, 28);
+            let circle = |y| buf[(3, y)].symbol().to_owned();
+            (6..10).map(circle).collect()
+        };
+        // All are closed. Agy never tells.
+        assert_eq!(circles(&mut app), "○○○ ");
+        assert_eq!(app.counts, [4, 0, 0, 0, 3]);
+
+        // Nothing has to be drawn again if nothing has changed.
+        let working = [("two-2", Some(Status::Working))];
+        assert!(tell(&mut app, Agent::Claude, &working));
+        assert!(!tell(&mut app, Agent::Claude, &working));
+        assert_eq!(circles(&mut app), "○●○ ");
+        assert_eq!(app.counts, [4, 0, 1, 0, 2]);
+
+        press(&mut app, KeyCode::Down);
+        assert!(!screen(&mut app, 100, 28).contains("reason"));
+        tell(
+            &mut app,
+            Agent::Claude,
+            &[("two-2", Some(Status::NeedsYou))],
+        );
+        let text = screen(&mut app, 100, 28);
+        assert!(text.contains("│ ● needs you · claude "), "{text}");
+        assert!(text.contains("│ reason  permission prompt "), "{text}");
+        let buf = draw(&mut app, 100, 28);
+        assert_eq!(cell(&buf, "● needs you").fg, YELLOW);
+        assert_eq!(cell(&buf, "permission prompt").fg, YELLOW);
+        assert_eq!(cell(&buf, "reason").fg, DIM);
+
+        // The agent does not answer any more: its circles are gone, the others stay.
+        hear(
+            &mut app,
+            News::Statuses(0, Agent::Claude, Report::default()),
+        );
+        assert_eq!(circles(&mut app), "  ○ ");
+        assert_eq!(app.counts, [4, 0, 0, 0, 1]);
+        assert!(screen(&mut app, 100, 28).contains("│ claude "));
+    }
+
+    #[test]
+    fn keeps_the_selection_when_statuses_change() {
+        let mut app = mock_up();
+        for _ in 0..2 {
+            press(&mut app, KeyCode::Right);
+        }
+        press(&mut app, KeyCode::Down);
+        assert_eq!(selected(&app), "Sprite batching");
+        // The other one in this tab is done.
+        tell(&mut app, Agent::Claude, &[]);
+        assert_eq!(listed(&app), ["# game", "Sprite"]);
+        assert_eq!(selected(&app), "Sprite batching");
+        tell(&mut app, Agent::Codex, &[]);
+        assert_eq!(selected(&app), "");
+        assert!(screen(&mut app, 100, 28).contains("nothing found"));
+    }
+
+    #[test]
+    fn waits_for_the_agent_before_opening() {
+        let mut app = app(vec![
+            item(Agent::Claude, GONE, 1, "one", &[]),
+            item(Agent::Claude, GONE, 2, "two", &[]),
+            item(Agent::Agy, GONE, 3, "three", &[]),
+        ]);
+        let checking = "\n Checking whether this session is already open…\n \
+            Enter: open without checking   Esc: cancel";
+        // The picker is back on the screen: what was said before is still shown…
+        app.round += 1;
+        assert!(!tell_late(&mut app));
+        assert_eq!(app.counts, [3, 0, 0, 0, 2]);
+        // …but the session could have been opened since then.
+        press(&mut app, KeyCode::Enter);
+        assert!(screen(&mut app, 100, 28).ends_with(checking));
+        assert!(matches!(app.go_on(), Action::Stay));
+        assert!(screen(&mut app, 100, 28).ends_with(checking));
+        // It has not.
+        assert!(tell(&mut app, Agent::Claude, &[]));
+        app.go_on();
+        assert_eq!(app.message.as_deref(), Some(OPENED));
+
+        // It has.
+        app.round += 1;
+        press(&mut app, KeyCode::Enter);
+        tell(&mut app, Agent::Claude, &[("one-1", Some(Status::Ready))]);
+        app.go_on();
+        assert!(app.message.as_ref().unwrap().contains("open (ready)"));
+        // This question is not taken back by the next report.
+        tell(&mut app, Agent::Claude, &[]);
+        app.go_on();
+        assert!(app.message.as_ref().unwrap().contains("open (ready)"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.message.as_deref(), Some(OPENED));
+
+        // Any other key cancels, a second Enter does not wait.
+        app.round += 1;
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Esc);
+        tell(&mut app, Agent::Claude, &[]);
+        app.go_on();
+        assert_eq!(app.message, None);
+        app.round += 1;
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.message.as_deref(), Some(OPENED));
+
+        // Only the session that was chosen is opened.
+        app.tab = 4;
+        app.filter();
+        press(&mut app, KeyCode::Enter);
+        tell(&mut app, Agent::Claude, &[("one-1", Some(Status::Working))]);
+        assert_eq!(selected(&app), "two");
+        app.go_on();
+        assert_eq!(app.message, None);
+
+        // Agy is never asked.
+        app.tab = 0;
+        app.filter();
+        app.round += 1;
+        press(&mut app, KeyCode::PageDown);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.message.as_deref(), Some(OPENED));
+    }
+
+    /// An answer to a question from the time before.
+    fn tell_late(app: &mut App) -> bool {
+        let report = Report::default();
+        hear(app, News::Statuses(app.round - 1, Agent::Claude, report))
+    }
+
+    #[test]
+    fn codex_sessions_closed_here_are_not_ready() {
+        let ready = [("one-1", Some(Status::Ready))];
+        let codex = || {
+            let mut app = app(vec![item(Agent::Codex, GONE, 1, "one", &[])]);
+            // It was not open anywhere. You open it and leave it again.
+            press(&mut app, KeyCode::Enter);
+            app.came_back();
+            app.round += 1;
+            app
+        };
+        let mut app = codex();
+        for _ in 0..2 {
+            tell(&mut app, Agent::Codex, &ready);
+            assert_eq!(app.counts, [1, 0, 0, 0, 1]);
+        }
+        // It can be opened again without a question, and it is still known where it was open.
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.message.as_deref(), Some(OPENED));
+        app.came_back();
+        app.round += 1;
+        tell(&mut app, Agent::Codex, &ready);
+        assert_eq!(app.counts, [1, 0, 0, 0, 1]);
+        // It is gone and then open again: this is another window.
+        tell(&mut app, Agent::Codex, &[]);
+        tell(&mut app, Agent::Codex, &ready);
+        assert_eq!(app.counts, [1, 0, 0, 1, 0]);
+
+        // The work goes on without a window, and there is an answer.
+        let mut app = codex();
+        tell(&mut app, Agent::Codex, &[("one-1", Some(Status::Working))]);
+        assert_eq!(app.counts, [1, 0, 1, 0, 0]);
+        tell(&mut app, Agent::Codex, &ready);
+        assert_eq!(app.counts, [1, 0, 0, 1, 0]);
+
+        // Codex would have closed it by now.
+        let mut app = codex();
+        for at in app.closed.values_mut() {
+            *at -= CODEX_KEEPS;
+        }
+        tell(&mut app, Agent::Codex, &ready);
+        assert_eq!(app.counts, [1, 0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn sessions_open_elsewhere_stay_ready() {
+        for agent in [Agent::Codex, Agent::Claude] {
+            let mut app = app(vec![item(agent, GONE, 1, "one", &[])]);
+            // It is open in another window, or it is not known whether it is.
+            let ready = [("one-1", Some(Status::Ready))];
+            for is_known in [true, false] {
+                if is_known {
+                    tell(&mut app, agent, &ready);
+                }
+                press(&mut app, KeyCode::Enter);
+                press(&mut app, KeyCode::Enter);
+                assert_eq!(app.message.as_deref(), Some(OPENED));
+                app.came_back();
+                app.round += 1;
+                tell(&mut app, agent, &ready);
+                assert_eq!(app.counts, [1, 0, 0, 1, 0]);
+                app.round += 1;
+            }
+        }
+        // A session of Claude Code that goes on in the background is really open.
+        let mut app = app(vec![item(Agent::Claude, GONE, 1, "one", &[])]);
+        press(&mut app, KeyCode::Enter);
+        app.came_back();
+        app.round += 1;
+        tell(&mut app, Agent::Claude, &[("one-1", Some(Status::Ready))]);
+        assert_eq!(app.counts, [1, 0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn opens_without_a_question_if_nothing_is_known() {
+        let mut app = app(vec![item(Agent::Claude, GONE, 1, "one", &[])]);
+        hear(
+            &mut app,
+            News::Statuses(0, Agent::Claude, Report::default()),
+        );
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.message.as_deref(), Some(OPENED));
+
+        // Open somewhere, but nobody says what it is doing.
+        tell(&mut app, Agent::Claude, &[("one-1", None)]);
+        assert_eq!(app.counts, [1, 0, 0, 0, 0]);
+        press(&mut app, KeyCode::Enter);
+        let question = "\n This session is already open in another program.\n Enter: open anyway   Esc: cancel";
+        assert!(screen(&mut app, 100, 28).ends_with(question));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.message.as_deref(), Some(OPENED));
+    }
+
+    #[test]
+    fn opens_an_unread_session_in_its_last_folder() {
+        let dir = TempDir::new("tui-unread");
+        let log = dir.0.join("rollout.jsonl");
+        let line = r#"{"type":"turn_context","payload":{"cwd":"C:\\dev\\<moved>"}}"#;
+        fs::write(&log, line).unwrap();
+        let mut unread = item(Agent::Codex, r"C:\dev\<old>", 1, "unread", &[]);
+        unread.prompts = None;
+        unread.session.logs = vec![Log {
+            path: log,
+            until: None,
+        }];
+        let mut app = app(vec![unread]);
+        press(&mut app, KeyCode::Enter);
+        let message = app.message.as_deref();
+        assert_eq!(message, Some(r"folder not found: C:\dev\<moved>"));
+    }
+
+    #[test]
+    fn esc_undoes_one_thing_at_a_time() {
+        let mut app = mock_up();
+        write(&mut app, "Ядра");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.message.is_some());
+        assert!(screen(&mut app, 100, 28).contains("Esc: cancel"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!((app.message.as_deref(), app.query.as_str()), (None, "Ядра"));
+        assert!(screen(&mut app, 100, 28).contains("Esc clear"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.query, "");
+        assert!(screen(&mut app, 100, 28).contains("Esc quit"));
+        assert!(matches!(press(&mut app, KeyCode::Esc), Action::Quit));
+    }
+
+    #[test]
+    fn understands_any_layout() {
+        let mut app = mock_up();
+        ctrl(&mut app, 'т');
+        assert_eq!(app.selected, 1);
+        ctrl(&mut app, 'З');
+        assert_eq!(app.selected, 0);
+        ctrl(&mut app, 'п');
+        assert!(!app.grouped);
+        assert!(matches!(ctrl(&mut app, 'c'), Action::Quit));
+        assert!(matches!(ctrl(&mut app, 'с'), Action::Quit));
+        assert_eq!(app.query, "");
+
+        let mut key = |code, modifiers, kind| {
+            app.key(KeyEvent::new_with_kind(code, modifiers, kind));
+            app.query.clone()
+        };
+        let (none, alt) = (KeyModifiers::NONE, KeyModifiers::ALT);
+        let (press, release) = (KeyEventKind::Press, KeyEventKind::Release);
+        assert_eq!(
+            key(KeyCode::Char('ґ'), alt | KeyModifiers::CONTROL, press),
+            "ґ"
+        );
+        assert_eq!(key(KeyCode::Char('x'), alt, press), "ґ");
+        assert_eq!(key(KeyCode::Char('x'), KeyModifiers::CONTROL, press), "ґ");
+        assert_eq!(key(KeyCode::Char('x'), none, release), "ґ");
+        assert_eq!(key(KeyCode::Char('Ж'), KeyModifiers::SHIFT, press), "ґЖ");
+        assert_eq!(key(KeyCode::Char('c'), none, press), "ґЖc");
+    }
+
+    #[test]
+    fn takes_in_what_has_been_read() {
+        let (sender, news) = mpsc::channel();
+        let mut app = App::new(PathBuf::from(HERE));
+        assert!(!app.hear(&news));
+        assert!(screen(&mut app, 100, 28).contains("reading sessions…"));
+
+        let unread = |minutes, title| {
+            let mut item = item(Agent::Codex, HERE, minutes, title, &[]);
+            item.session.id = title.to_owned();
+            item.prompts = None;
+            item
+        };
+        let list = vec![unread(1, "first"), unread(2, "second"), unread(3, "third")];
+        sender.send(News::List(list)).unwrap();
+        assert!(app.hear(&news));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(selected(&app), "second");
+
+        // The third one turns out to be the newest.
+        let mut read = item(Agent::Codex, HERE, 0, "third, renamed", &["message"]);
+        read.session.id = "third".to_owned();
+        sender.send(News::Read(Box::new(read))).unwrap();
+        assert!(app.hear(&news));
+        assert_eq!(selected(&app), "second");
+        press(&mut app, KeyCode::PageUp);
+        assert!(screen(&mut app, 100, 28).contains("│ message "));
+
+        sender.send(News::End).unwrap();
+        assert!(app.hear(&news));
+        assert!(!app.reading);
+        assert!(!app.hear(&news));
+        assert_eq!(app.shown.len(), 3);
+    }
+
+    #[test]
+    fn replaces_the_list_only_when_all_is_read() {
+        let roots = Roots {
+            claude: fixture(".claude"),
+            codex: fixture(".codex"),
+            agy: fixture(".gemini/antigravity-cli"),
+        };
+        let reports = |first| -> Vec<(&str, usize, bool)> {
+            let (sender, news) = mpsc::channel();
+            read(&roots, |report| sender.send(report).unwrap(), first);
+            let is_read = |item: &Item| item.prompts.is_some();
+            let report = |news| match news {
+                News::List(items) => ("list", items.len(), items.iter().all(is_read)),
+                News::Read(item) => ("read", 1, is_read(&item)),
+                News::End => ("end", 0, true),
+                News::Statuses(..) => panic!("nobody has asked"),
+                News::Failed(reason) => panic!("{reason}"),
+            };
+            news.try_iter().map(report).collect()
+        };
+        assert_eq!(reports(false), [("list", 8, true), ("end", 0, true)]);
+        let mut first = vec![("list", 8, false)];
+        first.extend([("read", 1, true); 8]);
+        first.push(("end", 0, true));
+        assert_eq!(reports(true), first);
+    }
+
+    #[test]
+    fn goes_on_if_reading_fails() {
+        let (sender, news) = mpsc::channel();
+        let mut app = App::new(PathBuf::from(HERE));
+        let list = vec![item(Agent::Agy, HERE, 1, "listed", &[])];
+        sender.send(News::List(list)).unwrap();
+        for reason in ["the cause", "a consequence"] {
+            sender.send(News::Failed(reason.to_owned())).unwrap();
+        }
+        assert!(app.hear(&news));
+        assert!(!app.reading);
+        assert_eq!(selected(&app), "listed");
+        assert!(screen(&mut app, 100, 28).contains("\n the cause\n"));
+    }
+
+    #[test]
+    fn fits_any_window() {
+        let emoji = "⚠️⚠️⚠️ ❤️ 👨‍👩‍👧 ".repeat(8);
+        let mut app = app(vec![
+            item(Agent::Agy, r"C:\⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️", 1, &emoji, &[&emoji]),
+            item(Agent::Agy, HERE, 2, &"ｗｉｄｅ漢字".repeat(9), &["漢字"]),
+            item(
+                Agent::Agy,
+                HERE,
+                3,
+                &"e\u{301}\u{302}".repeat(90),
+                &["\u{301}"],
+            ),
+            item(Agent::Agy, HERE, 4, "", &["", "\n\n"]),
+            item(Agent::Agy, HERE, 5, "last", &[&"word ".repeat(999)]),
+        ]);
+        let widths = [0, 1, 2, 3, 5, 9, 20, 40, 60, 89, 90, 91, 100, 300];
+        for key in ["", "g", "漢", "漢g"] {
+            for width in widths {
+                for height in (0..15).chain([40]) {
+                    for _ in 0..5 {
+                        draw(&mut app, width, height);
+                        press(&mut app, KeyCode::Down);
+                    }
+                    press(&mut app, KeyCode::PageUp);
+                }
+            }
+            app.message = Some("folder not found: C:\\some\\long\\path".to_owned());
+            draw(&mut app, 7, 9);
+            press(&mut app, KeyCode::Esc);
+            for c in key.chars() {
+                match c {
+                    'g' => drop(ctrl(&mut app, 'g')),
+                    c => write(&mut app, &c.to_string()),
+                }
+            }
+        }
+        // The ages stay in one column whatever the titles are made of.
+        app.query.clear();
+        app.filter();
+        let buf = draw(&mut app, 80, 20);
+        for y in [6, 7, 8, 9, 11] {
+            assert_eq!(buf[(77, y)].symbol(), "m", "row {y}");
+        }
+    }
+
+    #[test]
+    fn wraps_between_words() {
+        let wrapped = |text: &'static str, width| -> Vec<&str> {
+            wrap(text, width)
+                .into_iter()
+                .map(|line| &text[line])
+                .collect()
+        };
+        assert_eq!(wrapped("one two three", 7), ["one two ", "three"]);
+        assert_eq!(wrapped("one two three", 8), ["one two ", "three"]);
+        assert_eq!(wrapped("one   two", 4), ["one   ", "two"]);
+        assert_eq!(wrapped("abcdefgh ij", 3), ["abc", "def", "gh ", "ij"]);
+        assert_eq!(wrapped("a\n\nb\n", 5), ["a", "", "b", ""]);
+        assert_eq!(wrapped("    indented", 7), ["    ind", "ented"]);
+        assert_eq!(wrapped("漢字漢字", 5), ["漢字", "漢字"]);
+        assert_eq!(wrapped("", 5), [""]);
+
+        // Nothing is lost and everything fits, whatever the text is.
+        let pieces = ["a", "слово", "漢", " ", "  ", "\n", "long-long-word", "."];
+        let mut random = 1_u32;
+        for _ in 0..2000 {
+            let mut text = String::new();
+            for _ in 0..random % 23 {
+                random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                text.push_str(pieces[(random >> 16) as usize % pieces.len()]);
+            }
+            random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let width = 2 + (random >> 16) as usize % 15;
+            let mut end = 0;
+            for line in wrap(&text, width) {
+                assert!(
+                    line.start == end || text[end..line.start] == *"\n",
+                    "{text:?}"
+                );
+                assert!(
+                    text_width(text[line.clone()].trim_end()) <= width,
+                    "{text:?}"
+                );
+                end = line.end;
+            }
+            assert_eq!(end, text.len(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn shortens_texts_and_paths() {
+        assert_eq!(fit("точно", 5), "точно");
+        assert_eq!(fit("длиннее", 5), "длин…");
+        assert_eq!(fit("漢字漢字", 6), "漢字…");
+        assert_eq!(fit("⚠️⚠️⚠️", 5), "⚠️⚠️…");
+        assert_eq!(fit_end(r"C:\dev\simplePicker", 13), r"…simplePicker");
+        let home = env::home_dir().unwrap();
+        assert_eq!(short(&home), "~");
+        assert_eq!(short(&home.join("dev").join("x")), r"~\dev\x");
+        assert_eq!(short(Path::new(r"C:\dev")), r"C:\dev");
+    }
+
+    #[test]
+    fn tells_the_age() {
+        let (minute, hour, day) = (60, 60 * 60, 24 * 60 * 60);
+        for (seconds, expected) in [
+            (0, "now"),
+            (minute - 1, "now"),
+            (minute, "1m"),
+            (hour - 1, "59m"),
+            (hour, "1h"),
+            (day - 1, "23h"),
+            (day, "1d"),
+            (7 * day - 1, "6d"),
+            (7 * day, "1w"),
+            (400 * day, "57w"),
+        ] {
+            assert_eq!(
+                age(SystemTime::now() - Duration::from_secs(seconds)),
+                expected
+            );
+        }
+        assert_eq!(age(SystemTime::now() + Duration::from_secs(100)), "now");
+    }
+}

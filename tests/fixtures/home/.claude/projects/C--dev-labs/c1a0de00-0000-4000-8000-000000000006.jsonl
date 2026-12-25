@@ -1,0 +1,2 @@
+{"type":"user","message":{"role":"user","content":"summarize the changelog"},"promptSource":"sdk","timestamp":"2026-12-20T10:00:00.000Z","entrypoint":"sdk-cli","cwd":"C:\\dev\\labs","sessionId":"c1a0de00-0000-4000-8000-000000000006","version":"2.1.358","gitBranch":""}
+{"type":"ai-title","aiTitle":"Changelog summary","sessionId":"c1a0de00-0000-4000-8000-000000000006"}

@@ -1,0 +1,580 @@
+//! Finds sessions in the agents' own logs. Nothing here writes to them.
+//!
+//! Each agent has two steps: `list` is quick and reads only the ends of files,
+//! `load` reads everything and is meant for a background thread.
+
+pub mod agy;
+pub mod claude;
+pub mod codex;
+
+use std::cmp::Reverse;
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::num::NonZero;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+use crate::kernels;
+use crate::session::{Agent, Details, Session};
+
+/// How far from the start of a log to look for the first message.
+const HEAD_LINES: usize = 210;
+/// How much of the end of a log the quick list reads.
+const TAIL_BYTES: u64 = 64 * 1024;
+/// How much is read from a log first: the quick list seldom needs more.
+const FIRST_READ: usize = 64 * 1024;
+/// How much is read at once after that. With less the disk is slower, more changes nothing.
+const NEXT_READS: usize = 256 * 1024;
+const TITLE_CHARS: usize = 200;
+
+/// Folders where the agents keep their data.
+#[derive(Clone)]
+pub struct Roots {
+    pub claude: PathBuf,
+    pub codex: PathBuf,
+    pub agy: PathBuf,
+}
+
+impl Roots {
+    /// `None` when there is no home folder.
+    pub fn from_env() -> Option<Self> {
+        let home = env::home_dir()?;
+        let root = |var: &str, default: &str| match env::var_os(var) {
+            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+            _ => home.join(default),
+        };
+        Some(Self {
+            claude: root("CLAUDE_CONFIG_DIR", ".claude"),
+            codex: root("CODEX_HOME", ".codex"),
+            agy: home.join(".gemini").join("antigravity-cli"),
+        })
+    }
+}
+
+/// All sessions, newest first.
+pub fn list(roots: &Roots) -> Vec<Session> {
+    let mut sessions = thread::scope(|scope| {
+        let claude = scope.spawn(|| claude::list(&roots.claude));
+        let codex = scope.spawn(|| codex::list(&roots.codex));
+        let mut sessions = agy::list(&roots.agy);
+        sessions.extend(claude.join().expect("claude source"));
+        sessions.extend(codex.join().expect("codex source"));
+        sessions
+    });
+    sort(&mut sessions);
+    sessions
+}
+
+pub fn sort(sessions: &mut [Session]) {
+    sessions.sort_by_key(|s| Reverse(s.updated));
+}
+
+/// The slow part: your messages and whatever the quick list could not see.
+pub fn load(session: &Session) -> Details {
+    match session.agent {
+        Agent::Claude => claude::load(session),
+        Agent::Codex => codex::load(session),
+        Agent::Agy => agy::load(session),
+    }
+}
+
+/// Does the same work for many items in all threads of the processor. The results come in any order.
+pub fn at_once<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = thread::available_parallelism().map_or(1, NonZero::get);
+    let next = AtomicUsize::new(0);
+    let worker = || {
+        let mut results = Vec::new();
+        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            results.push(work(item));
+        }
+        results
+    };
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.min(items.len()))
+            .map(|_| scope.spawn(worker))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("a reading thread"))
+            .collect()
+    })
+}
+
+/// Lines of a `.jsonl` or `.jsonl.zst` file.
+struct Lines {
+    input: Box<dyn Read>,
+    buf: Vec<u8>,
+    start: usize,
+    end: usize,
+    done: bool,
+}
+
+impl Lines {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let input: Box<dyn Read> = if path.extension().is_some_and(|e| e == "zst") {
+            Box::new(zstd::Decoder::new(file)?)
+        } else {
+            Box::new(file)
+        };
+        Ok(Self::new(input))
+    }
+
+    fn new(input: Box<dyn Read>) -> Self {
+        Self {
+            input,
+            buf: vec![0; FIRST_READ],
+            start: 0,
+            end: 0,
+            done: false,
+        }
+    }
+
+    /// The next line without its line break. A read error ends the file: a log may be cut short.
+    fn next_line(&mut self) -> Option<&[u8]> {
+        let mut searched = 0;
+        let len = loop {
+            let unread = &self.buf[self.start..self.end];
+            if let Some(i) = kernels::find_byte(&unread[searched..], b'\n') {
+                break searched + i;
+            }
+            searched = unread.len();
+            if self.done {
+                if searched == 0 {
+                    return None;
+                }
+                break searched;
+            }
+            self.fill();
+        };
+        let line = self.start..self.start + len;
+        self.start = (line.end + 1).min(self.end);
+        Some(&self.buf[line])
+    }
+
+    fn fill(&mut self) {
+        let is_first = self.end == 0;
+        if !is_first && self.buf.len() < NEXT_READS {
+            self.buf.resize(NEXT_READS, 0);
+        }
+        self.buf.copy_within(self.start..self.end, 0);
+        self.end -= self.start;
+        self.start = 0;
+        if self.end == self.buf.len() {
+            self.buf.resize(self.buf.len() * 2, 0);
+        }
+        match self.input.read(&mut self.buf[self.end..]) {
+            Ok(0) => self.done = true,
+            Ok(n) => self.end += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => self.done = true,
+        }
+    }
+}
+
+/// Whole lines from the end of an uncompressed log.
+fn tail(path: &Path) -> Vec<u8> {
+    let read = || -> io::Result<Vec<u8>> {
+        let mut file = File::open(path)?;
+        let from = file.metadata()?.len().saturating_sub(TAIL_BYTES);
+        file.seek(SeekFrom::Start(from))?;
+        let mut bytes = Vec::with_capacity(TAIL_BYTES as usize + 1);
+        file.read_to_end(&mut bytes)?;
+        if from > 0 {
+            // The first line is cut.
+            let end = kernels::find_byte(&bytes, b'\n').map_or(bytes.len(), |i| i + 1);
+            bytes.drain(..end);
+        }
+        Ok(bytes)
+    };
+    read().unwrap_or_default()
+}
+
+/// Unknown or broken lines are skipped: log formats change between versions.
+fn parse(line: &[u8]) -> Option<Value> {
+    serde_json::from_slice(line).ok()
+}
+
+fn contains(line: &[u8], needle: &str) -> bool {
+    kernels::find_substr(line, needle.as_bytes()).is_some()
+}
+
+fn entries(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+}
+
+fn file_name(path: &Path) -> &str {
+    path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+}
+
+fn modified(path: &Path) -> SystemTime {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(UNIX_EPOCH)
+}
+
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// Text of a message stored as a string or as a list of blocks.
+fn text_of(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let (_, rest) = text.split_once(open)?;
+    Some(rest.split_once(close)?.0)
+}
+
+/// A message without control characters, `None` if nothing is left.
+fn clean(text: &str) -> Option<String> {
+    let text: String = text
+        .trim()
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect();
+    (!text.is_empty()).then_some(text)
+}
+
+/// A title: one line of limited length, `None` if nothing is left.
+fn title(text: &str) -> Option<String> {
+    let line: String = text
+        .split_whitespace()
+        .flat_map(|word| word.chars().chain([' ']))
+        .filter(|c| !c.is_control())
+        .take(TITLE_CHARS)
+        .collect();
+    let line = line.trim_end();
+    (!line.is_empty()).then(|| line.to_owned())
+}
+
+/// `2026-12-24T13:38:05.123Z`, to the second. The agents write only UTC.
+fn time(text: &str) -> Option<SystemTime> {
+    let number = |from: usize, to: usize| text.get(from..to)?.parse::<u64>().ok();
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    if !text.ends_with('Z') || year < 1970 || !(1..=12).contains(&month) || day == 0 {
+        return None;
+    }
+    // Years start in March here, so a leap day is the last day of a year.
+    let (y, m) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1 - 719_468;
+    let seconds = ((days * 24 + hour) * 60 + minute) * 60 + second;
+    Some(UNIX_EPOCH + Duration::from_secs(seconds))
+}
+
+/// Made-up sessions for tests.
+#[cfg(test)]
+pub fn fixture(dir: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/home")
+        .join(dir)
+}
+
+/// A folder that is removed after the test.
+#[cfg(test)]
+pub struct TempDir(pub PathBuf);
+
+#[cfg(test)]
+impl TempDir {
+    pub fn new(name: &str) -> Self {
+        let dir = env::temp_dir().join(format!("simplepicker-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Gives a few bytes at a time.
+    struct Slow(io::Cursor<Vec<u8>>, usize);
+
+    impl Read for Slow {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.1);
+            self.0.read(&mut buf[..n])
+        }
+    }
+
+    fn lines(mut lines: Lines) -> Vec<String> {
+        let mut all = Vec::new();
+        while let Some(line) = lines.next_line() {
+            all.push(String::from_utf8(line.to_vec()).unwrap());
+        }
+        all
+    }
+
+    #[test]
+    fn splits_lines_wherever_the_reads_end() {
+        let long = "x".repeat(200_000);
+        for (text, expected) in [
+            (String::new(), vec![]),
+            ("\n".into(), vec![""]),
+            ("a\n\nb".into(), vec!["a", "", "b"]),
+            (format!("a\n{long}\nb\n"), vec!["a", &long, "b"]),
+        ] {
+            for step in [1, 7, 65_536] {
+                let input = Slow(io::Cursor::new(text.clone().into_bytes()), step);
+                assert_eq!(lines(Lines::new(Box::new(input))), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn reads_what_is_left_of_a_damaged_packed_log() {
+        let dir = TempDir::new("damaged");
+        let path = dir.0.join("log.jsonl.zst");
+        let text: String = (0..50_000).map(|n| format!("line {n}\n")).collect();
+        let packed = zstd::encode_all(text.as_bytes(), 3).unwrap();
+
+        fs::write(&path, &packed).unwrap();
+        assert_eq!(lines(Lines::open(&path).unwrap()).len(), 50_000);
+
+        fs::write(&path, &packed[..packed.len() / 2]).unwrap();
+        assert!(lines(Lines::open(&path).unwrap()).len() < 50_000);
+    }
+
+    #[test]
+    fn tail_starts_with_a_whole_record() {
+        let dir = TempDir::new("tail");
+        let path = dir.0.join("log.jsonl");
+        let text: String = (0..20_000).map(|n| format!("{{\"n\":{n}}}\n")).collect();
+        fs::write(&path, text).unwrap();
+
+        let tail = |path: &Path| -> Vec<_> {
+            tail(path)
+                .split(|&b| b == b'\n')
+                .filter_map(parse)
+                .collect()
+        };
+        assert!(super::tail(&path).starts_with(b"{\"n\":"));
+        let rows = tail(&path);
+        let first = rows[0]["n"].as_u64().unwrap();
+        assert!(first > 0);
+        assert_eq!(rows.len() as u64, 20_000 - first);
+        assert!(tail(&dir.0.join("missing.jsonl")).is_empty());
+    }
+
+    #[test]
+    fn reads_utc_time() {
+        let seconds = |text| time(text).map(|t| t.duration_since(UNIX_EPOCH).unwrap().as_secs());
+        assert_eq!(seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(seconds("2000-02-29T12:00:00Z"), Some(951_825_600));
+        assert_eq!(seconds("2026-12-24T13:38:05.123Z"), Some(1_798_119_485));
+        assert_eq!(seconds("2027-03-01T00:00:00Z"), Some(1_803_859_200));
+        for bad in [
+            "",
+            "unknown",
+            "2026-12-24T13:38:05+02:00",
+            "2026-13-01T00:00:00Z",
+        ] {
+            assert_eq!(seconds(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn makes_a_safe_one_line_title() {
+        assert_eq!(
+            title("  two\n\tlines \u{1b}[31mred  ").as_deref(),
+            Some("two lines [31mred")
+        );
+        assert_eq!(title(" \n "), None);
+        assert_eq!(title(&"ж".repeat(1000)).unwrap().chars().count(), 200);
+    }
+
+    fn copy(from: &Path, to: &Path, more: &str) {
+        fs::create_dir_all(to).unwrap();
+        for path in entries(from) {
+            let to = to.join(file_name(&path));
+            if path.is_dir() {
+                copy(&path, &to, more);
+            } else {
+                let mut text = fs::read_to_string(&path).unwrap();
+                if to.extension().unwrap() == "jsonl" {
+                    text.push_str(more);
+                }
+                fs::write(to, text).unwrap();
+            }
+        }
+    }
+
+    fn roots(home: &Path) -> Roots {
+        Roots {
+            claude: home.join(".claude"),
+            codex: home.join(".codex"),
+            agy: home.join(".gemini/antigravity-cli"),
+        }
+    }
+
+    /// Everything that is known about the sessions after all is read, except when they were
+    /// active: the copies of the logs are new.
+    fn known(home: &Path) -> Vec<(Session, Vec<String>)> {
+        let mut known: Vec<_> = list(&roots(home))
+            .into_iter()
+            .map(|mut session| {
+                let details = load(&session);
+                session.refine(&details);
+                (session, details.prompts)
+            })
+            .collect();
+        known.sort_by(|(a, _), (b, _)| a.id.cmp(&b.id));
+        known
+    }
+
+    /// What a power cut leaves at the end of a log: half of a record or zeros.
+    fn cuts() -> [String; 3] {
+        let zeros = |n| "\0".repeat(n);
+        let half = r#"{"type":"user","timestamp":"2026-12-25T14:35"#.to_owned();
+        // The last one is longer than what the quick list reads.
+        [half, zeros(700), zeros(100_000)]
+    }
+
+    #[test]
+    fn a_power_cut_takes_only_the_last_record() {
+        let whole = known(&fixture(""));
+        // After it the agents start a new line. This is a message for each of them.
+        let next = r#"
+{"type":"user","message":{"content":"after the cut"},"origin":{"kind":"human"}}
+{"ordinal":999,"type":"event_msg","payload":{"item":{"type":"UserMessage","content":[{"type":"text","text":"after the cut"}]}}}
+{"type":"USER_INPUT","content":"<USER_REQUEST>after the cut</USER_REQUEST>"}
+"#;
+        for (n, cut) in cuts().iter().enumerate() {
+            let dir = TempDir::new(&format!("cut-{n}"));
+            copy(&fixture(""), &dir.0, cut);
+            let left = known(&dir.0);
+            assert_eq!(left.len(), whole.len());
+            for ((left, prompts), (whole, expected)) in left.iter().zip(&whole) {
+                assert_eq!(prompts, expected);
+                assert_eq!(
+                    (&left.id, &left.title, &left.cwd),
+                    (&whole.id, &whole.title, &whole.cwd)
+                );
+            }
+
+            let dir = TempDir::new(&format!("cut-next-{n}"));
+            copy(&fixture(""), &dir.0, &format!("{cut}{next}"));
+            let all = known(&dir.0);
+            for (session, prompts) in &whole {
+                let (_, now) = all.iter().find(|(s, _)| s.id == session.id).unwrap();
+                assert_eq!(now[..prompts.len()], prompts[..]);
+                assert_eq!(now[prompts.len()..], ["after the cut"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_wiped_file_takes_only_its_own_session() {
+        fn files(dir: &Path) -> Vec<PathBuf> {
+            let inside = |path: PathBuf| match path.is_dir() {
+                true => files(&path),
+                false => vec![path],
+            };
+            entries(dir).flat_map(inside).collect()
+        }
+        let dir = TempDir::new("wiped");
+        copy(&fixture(""), &dir.0, "");
+        let whole = known(&dir.0);
+        for file in files(&dir.0) {
+            let text = fs::read(&file).unwrap();
+            for left in [vec![0; text.len()], Vec::new()] {
+                fs::write(&file, left).unwrap();
+                let now = known(&dir.0);
+                let others = |s: &Session| s.logs.iter().all(|log| log.path != file);
+                for (session, prompts) in whole.iter().filter(|(s, _)| others(s)) {
+                    let same = now.iter().find(|(s, _)| s.id == session.id);
+                    let (_, now) =
+                        same.unwrap_or_else(|| panic!("{} without {file:?}", session.id));
+                    assert_eq!(now, prompts);
+                }
+            }
+            fs::write(&file, text).unwrap();
+        }
+    }
+
+    #[test]
+    fn survives_broken_records() {
+        let broken = r#"
+null
+[]
+"text"
+{"type":5}
+{"type":"user"}
+{"type":"user","message":"text"}
+{"type":"user","message":{"content":[5,null,{"text":7}]},"origin":[]}
+{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt"}}
+{"type":"ai-title"}
+{"id":7,"thread_name":[]}
+{"type":"session_meta","payload":"text"}
+{"type":"turn_context","payload":[]}
+{"type":"event_msg","payload":{"item":{"type":"UserMessage","content":{}}}}
+{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":null}}
+{"type":"USER_INPUT","content":{}}
+{"type":"USER_INPUT","content":"<USER_REQUEST></USER_REQUEST>"}
+{"type":"user","message":{"content":"cut"#;
+        let dir = TempDir::new("broken");
+        copy(&fixture(""), &dir.0, broken);
+        let all = |home: &Path| -> Vec<_> {
+            let quick = list(&roots(home));
+            let mut all: Vec<_> = quick
+                .iter()
+                .map(|s| (s.id.clone(), s.title.clone(), load(s).prompts))
+                .collect();
+            all.sort();
+            all
+        };
+        assert_eq!(all(&dir.0), all(&fixture("")));
+    }
+
+    #[test]
+    fn missing_agents_give_an_empty_list() {
+        let nowhere = fixture("nowhere");
+        let roots = Roots {
+            claude: nowhere.clone(),
+            codex: nowhere.clone(),
+            agy: nowhere,
+        };
+        assert!(list(&roots).is_empty());
+    }
+
+    #[test]
+    fn lists_all_agents_newest_first() {
+        let sessions = list(&roots(&fixture("")));
+        assert_eq!(sessions.len(), 8);
+        assert!(sessions.is_sorted_by_key(|s| Reverse(s.updated)));
+    }
+}

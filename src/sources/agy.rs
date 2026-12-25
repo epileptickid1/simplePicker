@@ -1,0 +1,183 @@
+//! agy: `brain/<id>/.system_generated/logs/transcript_full.jsonl`,
+//! titles and folders are in `cache/conversation_metadata.json`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use super::{HEAD_LINES, Lines};
+use crate::session::{Agent, Details, Log, Session};
+
+pub fn list(root: &Path) -> Vec<Session> {
+    let metadata: Value = fs::read(root.join("cache").join("conversation_metadata.json"))
+        .ok()
+        .and_then(|json| serde_json::from_slice(&json).ok())
+        .unwrap_or_default();
+    let dirs: Vec<_> = super::entries(&root.join("brain")).collect();
+    let conversations = &metadata["conversations"];
+    let sessions = super::at_once(&dirs, |dir| session(root, dir, conversations));
+    sessions.into_iter().flatten().collect()
+}
+
+fn session(root: &Path, dir: &Path, conversations: &Value) -> Option<Session> {
+    let id = super::file_name(dir);
+    let about = &conversations[id];
+    let summary = &about["summary"];
+    if !super::is_uuid(id) || about["is_internal"] == true || summary["Archived"] == true {
+        return None;
+    }
+    let path = dir
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript_full.jsonl");
+    // Subagents and empty conversations have no messages from you.
+    let first_prompt = first_prompt(&path)?;
+    let title = ["Title", "Preview"]
+        .iter()
+        .find_map(|key| super::title(summary[key].as_str()?))
+        .or_else(|| super::title(&first_prompt))?;
+    let cwd = summary["WorkspaceURIs"][0]
+        .as_str()
+        .and_then(folder)
+        .or_else(|| folder_from_history(root, id));
+    Some(Session {
+        agent: Agent::Agy,
+        id: id.to_owned(),
+        title,
+        cwd: cwd.unwrap_or_default(),
+        branch: None,
+        updated: super::modified(&path),
+        logs: vec![Log { path, until: None }],
+    })
+}
+
+fn first_prompt(path: &Path) -> Option<String> {
+    let mut lines = Lines::open(path).ok()?;
+    (0..HEAD_LINES).find_map(|_| prompt(lines.next_line()?))
+}
+
+pub fn load(session: &Session) -> Details {
+    let mut prompts = Vec::new();
+    for log in &session.logs {
+        let Ok(mut lines) = Lines::open(&log.path) else {
+            continue;
+        };
+        while let Some(line) = lines.next_line() {
+            prompts.extend(prompt(line));
+        }
+    }
+    Details {
+        prompts,
+        ..Details::default()
+    }
+}
+
+/// Your message from a log line, if it is one.
+fn prompt(line: &[u8]) -> Option<String> {
+    if !super::contains(line, r#""USER_INPUT""#) {
+        return None;
+    }
+    let row = super::parse(line)?;
+    if row["type"] != "USER_INPUT" {
+        return None;
+    }
+    let content = row["content"].as_str()?;
+    super::clean(super::between(content, "<USER_REQUEST>", "</USER_REQUEST>").unwrap_or(content))
+}
+
+/// The cache may not know a new conversation yet, but the input history does.
+fn folder_from_history(root: &Path, id: &str) -> Option<PathBuf> {
+    let mut lines = Lines::open(&root.join("history.jsonl")).ok()?;
+    while let Some(line) = lines.next_line() {
+        if super::contains(line, id)
+            && let Some(row) = super::parse(line)
+            && row["conversationId"] == id
+            && let Some(folder) = row["workspace"].as_str()
+        {
+            return Some(PathBuf::from(folder));
+        }
+    }
+    None
+}
+
+/// `file:///C:/dev/my%20game` → `C:\dev\my game`.
+fn folder(uri: &str) -> Option<PathBuf> {
+    let path = decode(uri.strip_prefix("file://")?)?;
+    if !cfg!(windows) {
+        return Some(PathBuf::from(path));
+    }
+    let path = path.replace('/', "\\");
+    // A network folder has the server name right after `file://`.
+    Some(match path.strip_prefix('\\') {
+        Some(local) => PathBuf::from(local),
+        None => PathBuf::from(format!(r"\\{path}")),
+    })
+}
+
+/// Undoes percent-encoding.
+fn decode(text: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((plain, tail)) = rest.split_once('%') {
+        bytes.extend_from_slice(plain.as_bytes());
+        bytes.push(u8::from_str_radix(tail.get(..2)?, 16).ok()?);
+        rest = &tail[2..];
+    }
+    bytes.extend_from_slice(rest.as_bytes());
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sources::fixture;
+
+    fn sessions() -> Vec<Session> {
+        let mut sessions = list(&fixture(".gemini/antigravity-cli"));
+        sessions.sort_by(|a, b| a.id.cmp(&b.id));
+        sessions
+    }
+
+    #[test]
+    fn lists_only_conversations() {
+        // Hidden: a subagent and a conversation without messages.
+        let sessions = sessions();
+        let shown: Vec<_> = sessions
+            .iter()
+            .map(|s| (s.title.as_str(), s.cwd.to_str().unwrap()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("TUI layout: две панели", r"C:\dev\simplePicker"),
+                ("лабораторна: комп’ютерні мережі", r"C:\dev\my labs\мережі"),
+                ("new conversation, not in the cache yet", r"C:\dev\fresh"),
+            ]
+        );
+    }
+
+    #[test]
+    fn loads_only_your_requests() {
+        assert_eq!(
+            load(&sessions()[0]).prompts,
+            ["сделай две панели", "превью справа,\nсписок слева"]
+        );
+    }
+
+    #[test]
+    fn reads_folder_links() {
+        let folder = |uri| folder(uri).map(|p| p.to_str().unwrap().to_owned());
+        assert_eq!(
+            folder("file:///C:/dev/my%20game").as_deref(),
+            Some(r"C:\dev\my game")
+        );
+        assert_eq!(
+            folder("file://server/share/x").as_deref(),
+            Some(r"\\server\share\x")
+        );
+        for bad in ["C:/dev", "file:///C:/50%", "file:///%zz", "file:///%FF"] {
+            assert_eq!(folder(bad), None, "{bad}");
+        }
+    }
+}
