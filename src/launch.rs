@@ -82,6 +82,9 @@ pub fn run(mut command: Command) -> Result<(), String> {
     // the picker would get wrong keys afterwards.
     let consoles = [io::stdin().as_raw_handle(), io::stdout().as_raw_handle()];
     let modes = consoles.map(console_mode);
+    // Whatever has been pressed until now was not meant for the agent.
+    // SAFETY: a wrong handle only gives an error.
+    unsafe { FlushConsoleInputBuffer(consoles[0]) };
     let result = command.status();
     for (console, mode) in consoles.into_iter().zip(modes) {
         set_console_mode(console, mode);
@@ -106,6 +109,7 @@ unsafe extern "system" {
     ) -> i32;
     fn GetConsoleMode(console: RawHandle, mode: *mut u32) -> i32;
     fn SetConsoleMode(console: RawHandle, mode: u32) -> i32;
+    fn FlushConsoleInputBuffer(console: RawHandle) -> i32;
 }
 
 /// `None` if the handle is not a console.

@@ -3,36 +3,44 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use serde_json::Value;
 
+use super::memory::{Found, Known};
 use super::{HEAD_LINES, Lines};
 use crate::session::{Agent, Details, Log, Session};
 
-pub fn list(root: &Path) -> Vec<Session> {
-    let metadata: Value = fs::read(root.join("cache").join("conversation_metadata.json"))
-        .ok()
-        .and_then(|json| serde_json::from_slice(&json).ok())
-        .unwrap_or_default();
-    let dirs: Vec<_> = super::entries(&root.join("brain")).collect();
-    let conversations = &metadata["conversations"];
-    let sessions = super::at_once(&dirs, |dir| session(root, dir, conversations));
-    sessions.into_iter().flatten().collect()
+pub fn list(root: &Path, known: &mut Known, all: bool) -> Vec<Found> {
+    let cache = root.join("cache").join("conversation_metadata.json");
+    let metadata = LazyLock::new(|| -> Value {
+        let json = fs::read(&cache).ok();
+        json.and_then(|json| serde_json::from_slice(&json).ok())
+            .unwrap_or_default()
+    });
+    let log = |dir: PathBuf| {
+        let id = super::file_name(&dir).to_owned();
+        let logs = dir.join(".system_generated").join("logs");
+        super::is_uuid(&id).then(|| (id, logs.join("transcript_full.jsonl")))
+    };
+    let logs: Vec<_> = super::entries(&root.join("brain"))
+        .filter_map(log)
+        .collect();
+    let common = [cache.clone(), history(root)];
+    let read = |(id, path): &(String, PathBuf)| {
+        let about = &metadata["conversations"][id.as_str()];
+        session(root, id, path, about)
+    };
+    known.sessions(&logs, |(_, path)| path, &common, all, read)
 }
 
-fn session(root: &Path, dir: &Path, conversations: &Value) -> Option<Session> {
-    let id = super::file_name(dir);
-    let about = &conversations[id];
+fn session(root: &Path, id: &str, path: &Path, about: &Value) -> Option<Session> {
     let summary = &about["summary"];
-    if !super::is_uuid(id) || about["is_internal"] == true || summary["Archived"] == true {
+    if about["is_internal"] == true || summary["Archived"] == true {
         return None;
     }
-    let path = dir
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript_full.jsonl");
     // Subagents and empty conversations have no messages from you.
-    let first_prompt = first_prompt(&path)?;
+    let first_prompt = first_prompt(path)?;
     let title = ["Title", "Preview"]
         .iter()
         .find_map(|key| super::title(summary[key].as_str()?))
@@ -47,8 +55,11 @@ fn session(root: &Path, dir: &Path, conversations: &Value) -> Option<Session> {
         title,
         cwd: cwd.unwrap_or_default(),
         branch: None,
-        updated: super::modified(&path),
-        logs: vec![Log { path, until: None }],
+        updated: super::modified(path),
+        logs: vec![Log {
+            path: path.to_owned(),
+            until: None,
+        }],
     })
 }
 
@@ -86,9 +97,13 @@ fn prompt(line: &[u8]) -> Option<String> {
     super::clean(super::between(content, "<USER_REQUEST>", "</USER_REQUEST>").unwrap_or(content))
 }
 
+fn history(root: &Path) -> PathBuf {
+    root.join("history.jsonl")
+}
+
 /// The cache may not know a new conversation yet, but the input history does.
 fn folder_from_history(root: &Path, id: &str) -> Option<PathBuf> {
-    let mut lines = Lines::open(&root.join("history.jsonl")).ok()?;
+    let mut lines = Lines::open(&history(root)).ok()?;
     while let Some(line) = lines.next_line() {
         if super::contains(line, id)
             && let Some(row) = super::parse(line)
@@ -134,7 +149,7 @@ mod tests {
     use crate::sources::fixture;
 
     fn sessions() -> Vec<Session> {
-        let mut sessions = list(&fixture(".gemini/antigravity-cli"));
+        let mut sessions = super::super::list_once(list, &fixture(".gemini/antigravity-cli"));
         sessions.sort_by(|a, b| a.id.cmp(&b.id));
         sessions
     }

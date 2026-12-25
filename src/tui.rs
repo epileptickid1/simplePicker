@@ -2,15 +2,15 @@
 
 use std::array;
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io;
 use std::ops::Range;
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,6 +28,7 @@ use ratatui::widgets::Widget;
 
 use crate::bell::Bell;
 use crate::session::{Agent, Session, Status};
+use crate::sources::memory::{Found, Memory};
 use crate::sources::{self, Roots};
 use crate::status::{self, Report};
 use crate::{launch, search};
@@ -53,6 +54,22 @@ const OTHER_ROWS: u16 = 8;
 /// Codex keeps a session open for a minute after its last window is closed. A little more,
 /// because closing takes time too.
 const CODEX_KEEPS: Duration = Duration::from_secs(70);
+
+/// How often the logs are looked at.
+const LOOK_EVERY: Duration = Duration::from_secs(2);
+/// How often also those that have been quiet for long.
+const LOOK_AT_ALL_EVERY: Duration = Duration::from_secs(10);
+/// After a session is read, it is not read again for this many times as long as it took:
+/// an agent writes to its log all the time, and some logs are large.
+const REST: u32 = 200;
+/// Sessions that were active within this time do not change places.
+const CALM: Duration = Duration::from_secs(5 * 60);
+
+/// An agent starts when nothing has been pressed for this long: the second of two quick Enters
+/// is not for the agent.
+const QUIET: Duration = Duration::from_millis(300);
+/// But it does not wait longer than this.
+const QUIET_AT_MOST: Duration = Duration::from_secs(1);
 
 const DIM: Color = Color::Rgb(0x6f, 0x74, 0x7a);
 const FRAME: Color = Color::Rgb(0x4a, 0x4f, 0x55);
@@ -117,20 +134,19 @@ pub fn run(roots: Roots) -> io::Result<()> {
             }
         }));
         let mut app = App::new(here);
-        let mut first = true;
+        let memory = Arc::default();
         loop {
-            let (folders, reports) = (roots.clone(), tell.clone());
-            thread::spawn(move || read(&folders, reports, first));
             app.reading = true;
-            first = false;
             app.round += 1;
+            let following = follow(&roots, &memory, &tell);
             let watching = watch(&roots, app.round, &tell);
             let command = app.run(&mut terminal, &news, &bell)?;
-            // While an agent has the terminal, nobody sees the statuses.
-            drop(watching);
+            // While an agent has the terminal, nobody sees the list.
+            drop((following, watching));
             let Some(command) = command else {
                 return Ok(());
             };
+            wait_for_quiet(app.enter_is_down)?;
             terminal.show_cursor()?;
             ratatui::try_restore()?;
             // Otherwise the last agent stays visible until this one draws something. In Windows
@@ -152,10 +168,61 @@ pub fn run(roots: Roots) -> io::Result<()> {
     result
 }
 
+/// Takes the keys that are pressed right after the Enter that opens a session.
+fn wait_for_quiet(enter_is_down: bool) -> io::Result<()> {
+    let mut quiet = Quiet::new(enter_is_down, Instant::now());
+    while event::poll(quiet.left(Instant::now()))? {
+        if let Event::Key(key) = event::read()? {
+            quiet.see(key, Instant::now());
+        }
+    }
+    Ok(())
+}
+
+struct Quiet {
+    enter_is_down: bool,
+    last_key: Instant,
+    end: Instant,
+}
+
+impl Quiet {
+    fn new(enter_is_down: bool, now: Instant) -> Self {
+        Self {
+            enter_is_down,
+            last_key: now,
+            end: now + QUIET_AT_MOST,
+        }
+    }
+
+    fn see(&mut self, key: KeyEvent, now: Instant) {
+        let is_down = key.kind != KeyEventKind::Release;
+        if key.code == KeyCode::Enter {
+            self.enter_is_down = is_down;
+        }
+        if is_down {
+            self.last_key = now;
+        }
+    }
+
+    /// How long to wait if nothing else is pressed. A key that is held down is repeated only
+    /// after a while, so it has to be let go of.
+    fn left(&self, now: Instant) -> Duration {
+        let until = match self.enter_is_down {
+            true => self.end,
+            false => self.end.min(self.last_key + QUIET),
+        };
+        until.saturating_duration_since(now)
+    }
+}
+
 /// What the background threads report.
 enum News {
+    /// All sessions, before your messages in them are read.
     List(Vec<Item>),
+    /// A session that is new or has changed.
     Read(Box<Item>),
+    Gone(Id),
+    /// Everything that was there at the beginning of the round is read.
     End,
     /// The round it was asked in, see `App::round`.
     Statuses(usize, Agent, Report),
@@ -179,29 +246,90 @@ fn watch(
     })
 }
 
-/// Reads all sessions. The first time the list comes at once, then each session with your
-/// messages. Later only the complete list comes: until then the old one stays as it is.
-fn read(roots: &Roots, tell: impl Fn(News) + Sync, first: bool) {
-    let sessions = sources::list(roots);
-    if first {
-        let items = sessions.iter().cloned().map(|s| Item::new(s, None));
-        tell(News::List(items.collect()));
+/// Reads the sessions and then everything that changes in them until the returned value is dropped.
+fn follow(
+    roots: &Roots,
+    memory: &Arc<Mutex<Told>>,
+    tell: &(impl Fn(News) + Clone + Send + Sync + 'static),
+) -> Sender<()> {
+    let (following, stop) = mpsc::channel::<()>();
+    let (roots, memory, tell) = (roots.clone(), memory.clone(), tell.clone());
+    thread::spawn(move || {
+        // The thread of the last round may still be busy. If it has failed, what it has not
+        // told is read again.
+        let mut told = memory.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut last_full: Option<Instant> = None;
+        loop {
+            let now = Instant::now();
+            let all = last_full.is_none_or(|at| now.duration_since(at) >= LOOK_AT_ALL_EVERY);
+            told.look(&roots, all, &tell);
+            if last_full.is_none() {
+                tell(News::End);
+            }
+            if all {
+                last_full = Some(now);
+            }
+            if stop.recv_timeout(LOOK_EVERY) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+        }
+    });
+    following
+}
+
+/// What the picker already knows about the sessions.
+#[derive(Default)]
+struct Told {
+    memory: Memory,
+    /// Also when a session may be read again.
+    sessions: HashMap<Id, (Found, Instant)>,
+}
+
+impl Told {
+    /// Looks at the logs and tells what is new. The first time the list comes at once,
+    /// and then each session with your messages.
+    fn look(&mut self, roots: &Roots, all: bool, tell: &(impl Fn(News) + Sync)) {
+        let found = self.memory.list(roots, all);
+        if self.sessions.is_empty() && !found.is_empty() {
+            let items = found.iter().map(|f| Item::new(f.session.clone(), None));
+            tell(News::List(items.collect()));
+        }
+        let ids: HashSet<_> = found.iter().map(|f| id(&f.session)).collect();
+        self.sessions.retain(|id, _| {
+            let is_there = ids.contains(id);
+            if !is_there {
+                tell(News::Gone(id.clone()));
+            }
+            is_there
+        });
+
+        let now = Instant::now();
+        let is_new = |found: &Found| {
+            let told = self.sessions.get(&id(&found.session));
+            told.is_none_or(|(told, rest)| told != found && now >= *rest)
+        };
+        let new: Vec<_> = found.into_iter().filter(is_new).collect();
+        let read = sources::at_once(&new, |found| {
+            let started = Instant::now();
+            let details = sources::load(&found.session);
+            let mut session = found.session.clone();
+            session.refine(&details);
+            tell(News::Read(Box::new(Item::new(
+                session,
+                Some(details.prompts),
+            ))));
+            let rest = Instant::now() + started.elapsed() * REST;
+            (id(&found.session), (found.clone(), rest))
+        });
+        self.sessions.extend(read);
     }
-    let item = |session: &Session| {
-        let details = sources::load(session);
-        let mut session = session.clone();
-        session.refine(&details);
-        Item::new(session, Some(details.prompts))
-    };
-    if first {
-        sources::at_once(&sessions, |s| tell(News::Read(Box::new(item(s)))));
-    } else {
-        tell(News::List(sources::at_once(&sessions, item)));
-    }
-    tell(News::End);
 }
 
 type Id = (Agent, String);
+
+fn id(session: &Session) -> Id {
+    (session.agent, session.id.clone())
+}
 
 struct Item {
     session: Session,
@@ -237,7 +365,7 @@ impl Item {
     }
 
     fn id(&self) -> Id {
-        (self.session.agent, self.session.id.clone())
+        id(&self.session)
     }
 }
 
@@ -294,6 +422,7 @@ struct App {
     asked: Option<Id>,
     /// It asks only because the agent has not said yet which sessions are open.
     checking: bool,
+    enter_is_down: bool,
 
     /// The Codex session that was opened last, if no other window had it.
     opened: Option<String>,
@@ -324,6 +453,7 @@ impl App {
             message: None,
             asked: None,
             checking: false,
+            enter_is_down: false,
             opened: None,
             closed: HashMap::new(),
         }
@@ -364,6 +494,7 @@ impl App {
     /// Takes in what the background threads have found. Returns whether anything changed.
     fn hear(&mut self, news: &Receiver<News>) -> bool {
         let current = self.current().map(Item::id);
+        let was_reading = self.reading;
         let mut changed = false;
         for news in news.try_iter() {
             match news {
@@ -383,10 +514,13 @@ impl App {
                 News::List(items) => self.items = items,
                 News::Read(item) => {
                     let id = item.id();
-                    if let Some(old) = self.items.iter_mut().find(|old| old.id() == id) {
-                        *old = *item;
+                    match self.items.iter_mut().find(|old| old.id() == id) {
+                        Some(old) => *old = *item,
+                        // Of those that are equally new it is the first.
+                        None => self.items.insert(0, *item),
                     }
                 }
+                News::Gone(id) => self.items.retain(|item| item.id() != id),
                 News::End => self.reading = false,
                 News::Failed(reason) => {
                     self.reading = false;
@@ -397,7 +531,7 @@ impl App {
             changed = true;
         }
         if changed {
-            self.items.sort_by_key(|i| Reverse(i.session.updated));
+            self.sort(was_reading);
             self.refresh();
             // The selection stays on its session even if the session has moved.
             let place = current.and_then(|id| {
@@ -407,6 +541,20 @@ impl App {
             self.select(place.unwrap_or(self.selected));
         }
         changed
+    }
+
+    /// The newest sessions go first. If it is not `exact`, those that are active now stay where
+    /// they are: otherwise two working agents would change places all the time.
+    fn sort(&mut self, exact: bool) {
+        let now = SystemTime::now();
+        self.items.sort_by_key(|item| {
+            let updated = item.session.updated;
+            let passed = now.duration_since(updated).unwrap_or_default();
+            Reverse(match passed < CALM && !exact {
+                true => now,
+                false => updated,
+            })
+        });
     }
 
     /// The agent has ended and the picker is back.
@@ -528,6 +676,9 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent) -> Action {
+        if key.code == KeyCode::Enter {
+            self.enter_is_down = key.kind != KeyEventKind::Release;
+        }
         if key.kind == KeyEventKind::Release {
             return Action::Stay;
         }
@@ -1062,6 +1213,7 @@ mod tests {
 
     use ratatui::buffer::Cell;
     use ratatui::style::Modifier;
+    use serde_json::json;
 
     use super::*;
     use crate::session::Log;
@@ -1898,31 +2050,194 @@ mod tests {
         assert_eq!(app.shown.len(), 3);
     }
 
+    /// What is told about the logs: the kind of news and the title.
+    fn look(told: &mut Told, roots: &Roots) -> Vec<(&'static str, String)> {
+        let (sender, news) = mpsc::channel();
+        told.look(roots, true, &|report| sender.send(report).unwrap());
+        let title = |item: &Item| item.session.title.clone();
+        let report = |news| match news {
+            News::List(items) => {
+                assert!(items.iter().all(|item| item.prompts.is_none()));
+                ("list", items.len().to_string())
+            }
+            News::Read(item) => {
+                assert!(item.prompts.is_some());
+                ("read", title(&item))
+            }
+            News::Gone((_, id)) => ("gone", id),
+            News::End | News::Statuses(..) | News::Failed(_) => panic!("not about the logs"),
+        };
+        news.try_iter().map(report).collect()
+    }
+
     #[test]
-    fn replaces_the_list_only_when_all_is_read() {
+    fn tells_only_what_is_new_in_the_logs() {
+        let mut told = Told::default();
         let roots = Roots {
             claude: fixture(".claude"),
             codex: fixture(".codex"),
             agy: fixture(".gemini/antigravity-cli"),
         };
-        let reports = |first| -> Vec<(&str, usize, bool)> {
-            let (sender, news) = mpsc::channel();
-            read(&roots, |report| sender.send(report).unwrap(), first);
-            let is_read = |item: &Item| item.prompts.is_some();
-            let report = |news| match news {
-                News::List(items) => ("list", items.len(), items.iter().all(is_read)),
-                News::Read(item) => ("read", 1, is_read(&item)),
-                News::End => ("end", 0, true),
-                News::Statuses(..) => panic!("nobody has asked"),
-                News::Failed(reason) => panic!("{reason}"),
-            };
-            news.try_iter().map(report).collect()
+        let first = look(&mut told, &roots);
+        assert_eq!(first[0], ("list", "8".to_owned()));
+        assert_eq!(first[1..].len(), 8);
+        assert!(first[1..].iter().all(|(kind, _)| *kind == "read"));
+        assert_eq!(look(&mut told, &roots), []);
+
+        let dir = TempDir::new("tui-follow");
+        let project = dir.0.join("projects").join("C--dev");
+        fs::create_dir_all(&project).unwrap();
+        let ids = ["1", "2"].map(|n| format!("c1a0de00-0000-4000-8000-00000000000{n}"));
+        let write = |id: &str, messages: &[&str]| {
+            let row =
+                |text| json!({"type": "user", "cwd": "C:\\dev", "message": {"content": text}});
+            let rows: Vec<_> = messages.iter().map(|text| row(text).to_string()).collect();
+            fs::write(project.join(format!("{id}.jsonl")), rows.join("\n")).unwrap();
         };
-        assert_eq!(reports(false), [("list", 8, true), ("end", 0, true)]);
-        let mut first = vec![("list", 8, false)];
-        first.extend([("read", 1, true); 8]);
-        first.push(("end", 0, true));
-        assert_eq!(reports(true), first);
+        let nowhere = dir.0.join("nowhere");
+        let roots = Roots {
+            claude: dir.0.clone(),
+            codex: nowhere.clone(),
+            agy: nowhere,
+        };
+        let mut told = Told::default();
+        let read = |title: &str| ("read", title.to_owned());
+        assert_eq!(look(&mut told, &roots), []);
+        write(&ids[0], &["one"]);
+        assert_eq!(
+            look(&mut told, &roots),
+            [("list", "1".to_owned()), read("one")]
+        );
+        write(&ids[1], &["two"]);
+        assert_eq!(look(&mut told, &roots), [read("two")]);
+        // The title is the same, but there is a new message.
+        let rest = |told: &mut Told, rest: Duration| {
+            for (_, again) in told.sessions.values_mut() {
+                *again = Instant::now() + rest;
+            }
+        };
+        write(&ids[0], &["one", "more"]);
+        rest(&mut told, Duration::from_secs(60));
+        assert_eq!(look(&mut told, &roots), []);
+        rest(&mut told, Duration::ZERO);
+        assert_eq!(look(&mut told, &roots), [read("one")]);
+        assert_eq!(look(&mut told, &roots), []);
+
+        fs::remove_file(project.join(format!("{}.jsonl", ids[0]))).unwrap();
+        assert_eq!(look(&mut told, &roots), [("gone", ids[0].clone())]);
+        assert_eq!(look(&mut told, &roots), []);
+    }
+
+    #[test]
+    fn follows_the_logs_until_it_is_dropped() {
+        let dir = TempDir::new("tui-follow-stop");
+        let nowhere = dir.0.join("nowhere");
+        let roots = Roots {
+            claude: nowhere.clone(),
+            codex: nowhere.clone(),
+            agy: nowhere,
+        };
+        let (sender, news) = mpsc::channel();
+        let tell = move |report| {
+            let _ = sender.send(report);
+        };
+        let memory = Arc::default();
+        // Each round ends its reading, even if there is nothing to read.
+        for _ in 0..2 {
+            let following = follow(&roots, &memory, &tell);
+            let patience = Duration::from_secs(10);
+            assert!(matches!(news.recv_timeout(patience), Ok(News::End)));
+            drop(following);
+        }
+        drop(tell);
+        // Now nobody can tell anything: the threads have ended.
+        let patience = Duration::from_secs(10);
+        let end = news.recv_timeout(patience).err();
+        assert_eq!(end, Some(RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn the_list_changes_while_you_look_at_it() {
+        let mut app = app(vec![
+            item(Agent::Claude, HERE, 1, "one", &["message"]),
+            item(Agent::Claude, HERE, 3, "two", &["message"]),
+            item(Agent::Claude, HERE, 60, "three", &["message"]),
+            item(Agent::Claude, HERE, 90, "four", &["message"]),
+        ]);
+        ctrl(&mut app, 'g');
+        write(&mut app, "message");
+        press(&mut app, KeyCode::Down);
+        let read = |app: &mut App, title: &str, was: u64, message: &str| {
+            let mut item = item(Agent::Claude, HERE, 0, title, &[message]);
+            item.session.id = format!("{title}-{was}");
+            assert!(hear(app, News::Read(Box::new(item))));
+        };
+        // Both are active now, so they do not change places.
+        read(&mut app, "two", 3, "message");
+        assert_eq!(listed(&app), ["one", "two", "three", "four"]);
+        // This one was not, and it does not push away the others.
+        read(&mut app, "four", 90, "message");
+        assert_eq!(listed(&app), ["one", "two", "four", "three"]);
+        // A new one is the first. The search and the selection stay as they are.
+        read(&mut app, "new", 0, "message");
+        read(&mut app, "other", 0, "nothing");
+        assert_eq!(listed(&app), ["new", "one", "two", "four", "three"]);
+        assert_eq!((selected(&app), app.query.as_str()), ("two", "message"));
+        read(&mut app, "other", 0, "the message");
+        assert_eq!(app.shown.len(), 6);
+
+        assert!(hear(&mut app, News::Gone((Agent::Claude, "one-1".into()))));
+        assert_eq!(selected(&app), "two");
+        assert!(hear(&mut app, News::Gone((Agent::Claude, "two-3".into()))));
+        assert_eq!(listed(&app), ["other", "new", "four", "three"]);
+        assert_eq!(selected(&app), "four");
+
+        // After an agent the list is sorted anew.
+        app.reading = true;
+        app.items[0].session.updated -= Duration::from_secs(120);
+        hear(&mut app, News::End);
+        assert_eq!(listed(&app), ["new", "four", "other", "three"]);
+    }
+
+    #[test]
+    fn waits_until_the_keys_are_quiet() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let left = |quiet: &Quiet, ms| quiet.left(at(ms)).as_millis();
+        let see = |quiet: &mut Quiet, code, kind, ms| {
+            let key = KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind);
+            quiet.see(key, at(ms));
+        };
+        let (enter, press, release) = (KeyCode::Enter, KeyEventKind::Press, KeyEventKind::Release);
+
+        // One Enter.
+        let mut quiet = Quiet::new(true, start);
+        assert_eq!(left(&quiet, 0), 1000);
+        see(&mut quiet, enter, release, 80);
+        assert_eq!(left(&quiet, 80), 220);
+        assert_eq!(left(&quiet, 300), 0);
+        // Two.
+        see(&mut quiet, enter, press, 200);
+        assert_eq!(left(&quiet, 200), 800);
+        see(&mut quiet, enter, release, 280);
+        assert_eq!(left(&quiet, 280), 220);
+        // Something else is pressed. It does not matter when it is let go of.
+        see(&mut quiet, KeyCode::Down, press, 400);
+        assert_eq!(left(&quiet, 400), 300);
+        see(&mut quiet, KeyCode::Down, release, 500);
+        assert_eq!(left(&quiet, 500), 200);
+        // Someone keeps pressing.
+        see(&mut quiet, enter, press, 950);
+        assert_eq!(left(&quiet, 960), 40);
+        assert_eq!(left(&quiet, 1200), 0);
+
+        // The question has been answered by the agent, Enter is up again.
+        assert_eq!(left(&Quiet::new(false, start), 0), 300);
+        let mut app = mock_up();
+        for (kind, is_down) in [(press, true), (release, false)] {
+            app.key(KeyEvent::new_with_kind(enter, KeyModifiers::NONE, kind));
+            assert_eq!(app.enter_is_down, is_down);
+        }
     }
 
     #[test]

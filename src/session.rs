@@ -41,7 +41,7 @@ impl Status {
 }
 
 /// What the list shows. Built without reading whole logs.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Session {
     pub agent: Agent,
     pub id: String,

@@ -4,22 +4,27 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::memory::{Found, Known};
 use super::{HEAD_LINES, Lines};
 use crate::session::{Agent, Details, Log, Session};
 
-pub fn list(root: &Path) -> Vec<Session> {
-    let files: Vec<_> = super::entries(&root.join("projects"))
+pub fn list(root: &Path, known: &mut Known, all: bool) -> Vec<Found> {
+    let logs: Vec<_> = super::entries(&root.join("projects"))
         .flat_map(|project| super::entries(&project))
+        .filter(|path| id(path).is_some())
         .collect();
-    let sessions = super::at_once(&files, |file| session(file));
-    sessions.into_iter().flatten().collect()
+    known.sessions(&logs, |path| path, &[], all, |path| session(path))
+}
+
+/// `None` if it is not the log of a session: subagents live in subfolders or in files with
+/// other names.
+fn id(path: &Path) -> Option<&str> {
+    let id = super::file_name(path).strip_suffix(".jsonl")?;
+    super::is_uuid(id).then_some(id)
 }
 
 fn session(path: &Path) -> Option<Session> {
-    // Subagents live in subfolders or in files with other names.
-    let id = super::file_name(path)
-        .strip_suffix(".jsonl")
-        .filter(|id| super::is_uuid(id))?;
+    let id = id(path)?;
 
     // Claude Code repeats the title as the log grows, so the current one is near the end.
     let mut titles = Titles::default();
@@ -200,7 +205,7 @@ mod tests {
     use crate::sources::{TempDir, fixture};
 
     fn sessions() -> Vec<Session> {
-        let mut sessions = list(&fixture(".claude"));
+        let mut sessions = super::super::list_once(list, &fixture(".claude"));
         sessions.sort_by(|a, b| a.id.cmp(&b.id));
         sessions
     }
@@ -267,7 +272,7 @@ mod tests {
         let log = format!("{first}\n{title}\n{}", filler.repeat(10_000));
         fs::write(project.join(format!("{id}.jsonl")), log).unwrap();
 
-        let mut session = list(&dir.0).remove(0);
+        let mut session = super::super::list_once(list, &dir.0).remove(0);
         assert!(session.title.starts_with("start xxx"));
         assert_eq!(session.cwd, Path::new(r"C:\dev\big"));
         session.refine(&load(&session));

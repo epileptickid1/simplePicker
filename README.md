@@ -4,6 +4,7 @@ A terminal picker for the sessions of Claude Code, Codex and agy: find a chat in
 
 - Searches titles, projects and your own messages, even if you typed in the wrong keyboard layout.
 - Shows which Claude Code and Codex sessions are working, ready or waiting for you.
+- Keeps the list up to date by itself while chats go on in other windows.
 - Only reads the logs of the agents and never changes their settings.
 
 ## Install

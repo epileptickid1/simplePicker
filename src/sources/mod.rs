@@ -1,13 +1,13 @@
 //! Finds sessions in the agents' own logs. Nothing here writes to them.
 //!
-//! Each agent has two steps: `list` is quick and reads only the ends of files,
-//! `load` reads everything and is meant for a background thread.
+//! Each agent has two steps: `list` is quick and reads only the ends of the files that have
+//! changed, `load` reads everything and is meant for a background thread.
 
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod memory;
 
-use std::cmp::Reverse;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
@@ -54,24 +54,6 @@ impl Roots {
             agy: home.join(".gemini").join("antigravity-cli"),
         })
     }
-}
-
-/// All sessions, newest first.
-pub fn list(roots: &Roots) -> Vec<Session> {
-    let mut sessions = thread::scope(|scope| {
-        let claude = scope.spawn(|| claude::list(&roots.claude));
-        let codex = scope.spawn(|| codex::list(&roots.codex));
-        let mut sessions = agy::list(&roots.agy);
-        sessions.extend(claude.join().expect("claude source"));
-        sessions.extend(codex.join().expect("codex source"));
-        sessions
-    });
-    sort(&mut sessions);
-    sessions
-}
-
-pub fn sort(sessions: &mut [Session]) {
-    sessions.sort_by_key(|s| Reverse(s.updated));
 }
 
 /// The slow part: your messages and whatever the quick list could not see.
@@ -289,6 +271,16 @@ fn time(text: &str) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_secs(seconds))
 }
 
+/// The sessions of one agent, as if they had never been listed before.
+#[cfg(test)]
+fn list_once(
+    list: fn(&Path, &mut memory::Known, bool) -> Vec<memory::Found>,
+    root: &Path,
+) -> Vec<Session> {
+    let found = list(root, &mut memory::Known::default(), true);
+    found.into_iter().map(|found| found.session).collect()
+}
+
 /// Made-up sessions for tests.
 #[cfg(test)]
 pub fn fixture(dir: &str) -> PathBuf {
@@ -433,6 +425,11 @@ mod tests {
         }
     }
 
+    fn list(roots: &Roots) -> Vec<Session> {
+        let found = memory::Memory::default().list(roots, true);
+        found.into_iter().map(|found| found.session).collect()
+    }
+
     fn roots(home: &Path) -> Roots {
         Roots {
             claude: home.join(".claude"),
@@ -571,10 +568,57 @@ null
         assert!(list(&roots).is_empty());
     }
 
+    /// What has been listed before must not change what is listed now.
     #[test]
-    fn lists_all_agents_newest_first() {
-        let sessions = list(&roots(&fixture("")));
-        assert_eq!(sessions.len(), 8);
-        assert!(sessions.is_sorted_by_key(|s| Reverse(s.updated)));
+    fn remembers_nothing_that_is_out_of_date() {
+        let sorted = |mut found: Vec<memory::Found>| {
+            found.sort_by(|a, b| a.session.id.cmp(&b.session.id));
+            found
+        };
+        let dir = TempDir::new("up-to-date");
+        copy(&fixture(""), &dir.0, "");
+        let roots = roots(&dir.0);
+        let mut memory = memory::Memory::default();
+        let mut check = |sessions| {
+            let now = sorted(memory.list(&roots, false));
+            assert_eq!(now.len(), sessions);
+            assert_eq!(now, sorted(memory::Memory::default().list(&roots, true)));
+            now
+        };
+        let before = check(8);
+        assert_eq!(check(8), before);
+
+        let append = |file: PathBuf, text: &str| {
+            let text = fs::read_to_string(&file).unwrap_or_default() + text + "\n";
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        // The names of Codex sessions and what is known about conversations of agy are in files
+        // of their own.
+        let codex = before.iter().find(|f| f.session.agent == Agent::Codex);
+        let id = &codex.unwrap().session.id;
+        let name = format!(r#"{{"id":"{id}","thread_name":"another name"}}"#);
+        append(roots.codex.join("session_index.jsonl"), &name);
+        let now = check(8);
+        assert!(now.iter().any(|f| f.session.title == "another name"));
+        fs::remove_file(roots.agy.join("cache/conversation_metadata.json")).unwrap();
+        assert_ne!(check(8), now);
+
+        // A chat that is started: first there is only a folder, then a log without messages.
+        let id = "c1a0de00-0000-4000-8000-0000000000ff";
+        let log = roots.claude.join(format!("projects/C--dev-new/{id}.jsonl"));
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        check(8);
+        append(log.clone(), r#"{"type":"mode","cwd":"C:\\dev\\new"}"#);
+        check(8);
+        let message = r#"{"type":"user","message":{"content":"hello"},"cwd":"C:\\dev\\new"}"#;
+        append(log.clone(), message);
+        let now = check(9);
+        assert!(now.iter().any(|f| f.session.title == "hello"));
+        // A later message does not change the title, but the log is not the same.
+        append(log.clone(), message);
+        assert_ne!(check(9), now);
+        fs::remove_file(log).unwrap();
+        check(8);
     }
 }

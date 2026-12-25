@@ -4,9 +4,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use serde_json::Value;
 
+use super::memory::{Found, Known};
 use super::{HEAD_LINES, Lines};
 use crate::session::{Agent, Details, Log, Session};
 
@@ -17,10 +19,11 @@ struct Rollout {
     thread: String,
 }
 
-pub fn list(root: &Path) -> Vec<Session> {
+pub fn list(root: &Path, known: &mut Known, all: bool) -> Vec<Found> {
     let mut rollouts = HashMap::new();
     find_rollouts(&root.join("sessions"), &mut rollouts);
-    let names = names(&root.join("session_index.jsonl"));
+    let index = root.join("session_index.jsonl");
+    let names = LazyLock::new(|| names(&index));
 
     // After a revert a session goes on in a new file, so the newest file is the current one.
     let mut current: HashMap<&str, &Rollout> = HashMap::new();
@@ -31,8 +34,9 @@ pub fn list(root: &Path) -> Vec<Session> {
         }
     }
     let current: Vec<_> = current.into_values().collect();
-    let sessions = super::at_once(&current, |rollout| session(rollout, &rollouts, &names));
-    sessions.into_iter().flatten().collect()
+    let common = [index.clone()];
+    let read = |rollout: &&Rollout| session(rollout, &rollouts, &names);
+    known.sessions(&current, |rollout| &rollout.path, &common, all, read)
 }
 
 /// Collects log files by rollout ID.
@@ -290,7 +294,7 @@ mod tests {
     use crate::sources::{TempDir, fixture};
 
     fn sessions(root: &Path) -> Vec<Session> {
-        let mut sessions = list(root);
+        let mut sessions = super::super::list_once(list, root);
         sessions.sort_by(|a, b| a.id.cmp(&b.id));
         sessions
     }
