@@ -40,11 +40,13 @@ const TABS: [(&str, Option<Status>); 5] = [
     ("Ready", Some(Status::Ready)),
     ("Inactive", Some(Status::Inactive)),
 ];
-const AGENTS: [Option<Agent>; 4] = [
+const AGENTS: [Option<Agent>; 6] = [
     None,
     Some(Agent::Claude),
     Some(Agent::Codex),
     Some(Agent::Agy),
+    Some(Agent::Kimi),
+    Some(Agent::Copilot),
 ];
 const PAGE: usize = 10;
 /// Narrower windows have no preview.
@@ -86,6 +88,8 @@ fn agent_color(agent: Agent) -> Color {
         Agent::Claude => Color::Rgb(0xe5, 0x9a, 0x76),
         Agent::Codex => Color::Rgb(0x7f, 0xb4, 0xe8),
         Agent::Agy => Color::Rgb(0xc3, 0xa0, 0xe8),
+        Agent::Kimi => Color::Rgb(0xe8, 0x92, 0xb4),
+        Agent::Copilot => Color::Rgb(0x6f, 0xc9, 0xc0),
     }
 }
 
@@ -711,7 +715,14 @@ impl App {
                 self.filter();
             }
             (KeyCode::BackTab, _) => {
-                self.agent = (self.agent + 1) % AGENTS.len();
+                // Agents without sessions are left out.
+                let has_sessions = |&n: &usize| {
+                    AGENTS[n].is_none_or(|agent| {
+                        self.items.iter().any(|item| item.session.agent == agent)
+                    })
+                };
+                let next = (self.agent + 1..AGENTS.len()).find(has_sessions);
+                self.agent = next.unwrap_or(0);
                 self.filter();
             }
             (_, Some('g')) => {
@@ -951,11 +962,11 @@ impl App {
             Span::styled(marker, base),
             circle(self.status(&item.session)),
             Span::raw(" "),
-            Span::styled(format!("{:<7}", agent.name()), agent_color(agent)),
+            Span::styled(format!("{:<8}", agent.name()), agent_color(agent)),
         ];
         // Then the title, the project if there are no groups, and the age.
         let project = if self.grouped { 0 } else { 13 };
-        let room = width.saturating_sub(11 + project + 5);
+        let room = width.saturating_sub(12 + project + 5);
         line.extend(self.cell(&item.session.title, room, base));
         if !self.grouped {
             line.push(Span::raw(" "));
@@ -1389,18 +1400,18 @@ mod tests {
 │ › █ search: title, project, your messages                  │                                     │
 ├────────────────────────────────────────────────────────────┼─────────────────────────────────────┤
 │ simplePicker  (current) ────────────────────────────────── │ Ядра на asm!: find_byte и           │
-│▎ ● claude Ядра на asm!: find_byte и find_substr         4m │ find_substr                         │
-│  ● codex  Parser for rollout files                      2h │ ● working · claude                  │
-│    agy    TUI layout: две панели                        1d │                                     │
-│  ○ claude Запуск .cmd на Windows                        2d │ folder  C:\dev\simplePicker         │
+│▎ ● claude  Ядра на asm!: find_byte и find_substr        4m │ find_substr                         │
+│  ● codex   Parser for rollout files                     2h │ ● working · claude                  │
+│    agy     TUI layout: две панели                       1d │                                     │
+│  ○ claude  Запуск .cmd на Windows                       2d │ folder  C:\dev\simplePicker         │
 │ game ───────────────────────────────────────────────────── │ branch  main                        │
-│  ● codex  Sprite batching                               8m │ updated 4m ago                      │
+│  ● codex   Sprite batching                              8m │ updated 4m ago                      │
 │ shop-api ───────────────────────────────────────────────── │                                     │
-│  ● claude Fix auth middleware                          35m │ last prompt                         │
-│  ○ codex  Миграция таблицы orders                       1d │ напиши find_byte на AVX2 и тест на  │
+│  ● claude  Fix auth middleware                         35m │ last prompt                         │
+│  ○ codex   Миграция таблицы orders                      1d │ напиши find_byte на AVX2 и тест на  │
 │ labs ───────────────────────────────────────────────────── │ границе страницы, потом поиск       │
-│    agy    Лабораторна: комп’ютерні мережі               3d │ подстроки                           │
-│  ○ claude Симплекс-метод, звіт                          5d │                                     │
+│    agy     Лабораторна: комп’ютерні мережі              3d │ подстроки                           │
+│  ○ claude  Симплекс-метод, звіт                         5d │                                     │
 └────────────────────────────────────────────────────────────┴─────────────────────────────────────┘
  ↑↓ move  Enter resume  Tab scope  Shift+Tab agent  Esc quit
  ←→ status  ^G group: project";
@@ -1418,11 +1429,11 @@ mod tests {
 ┌────────────────────────────────────────────────────────────┐
 │ › █ search: title, project, your messages                  │
 ├────────────────────────────────────────────────────────────┤
-│▎ ● claude Ядра на asm!: find_byte и find… simplePicker  4m │
-│  ● codex  Sprite batching                 game          8m │
-│  ● claude Fix auth middleware             shop-api     35m │
-│  ● codex  Parser for rollout files        simplePicker  2h │
-│    agy    TUI layout: две панели          simplePicker  1d │
+│▎ ● claude  Ядра на asm!: find_byte и fin… simplePicker  4m │
+│  ● codex   Sprite batching                game          8m │
+│  ● claude  Fix auth middleware            shop-api     35m │
+│  ● codex   Parser for rollout files       simplePicker  2h │
+│    agy     TUI layout: две панели         simplePicker  1d │
 └────────────────────────────────────────────────────────────┘
  ↑↓ move  Enter resume  Tab scope  Shift+Tab agent  Esc quit
  ←→ status  ^G group: none";
@@ -1435,20 +1446,20 @@ mod tests {
         write(&mut app, "и");
         let buf = draw(&mut app, 100, 28);
         let color = |text| cell(&buf, text).fg;
-        assert_eq!(color("● claude Ядра"), GREEN);
-        assert_eq!(color("● claude Fix"), YELLOW);
-        assert_eq!(color("● codex  Parser"), BLUE);
-        assert_eq!(color("○ codex  Миграция"), GRAY);
+        assert_eq!(color("● claude  Ядра"), GREEN);
+        assert_eq!(color("● claude  Fix"), YELLOW);
+        assert_eq!(color("● codex   Parser"), BLUE);
+        assert_eq!(color("○ codex   Миграция"), GRAY);
         assert_eq!(color("● working"), GREEN);
-        assert_eq!(color("claude Fix"), agent_color(Agent::Claude));
-        assert_eq!(color("codex  Parser"), agent_color(Agent::Codex));
-        assert_eq!(color("agy    TUI"), agent_color(Agent::Agy));
+        assert_eq!(color("claude  Fix"), agent_color(Agent::Claude));
+        assert_eq!(color("codex   Parser"), agent_color(Agent::Codex));
+        assert_eq!(color("agy     TUI"), agent_color(Agent::Agy));
         assert_eq!(color("35m"), DIM);
 
         let background = |text| Some(cell(&buf, text).bg);
         for text in [
             "▎ ●",
-            "● claude Ядра",
+            "● claude  Ядра",
             "Ядра на asm!: find_byte и find",
             " 4m ",
         ] {
@@ -2073,19 +2084,16 @@ mod tests {
     #[test]
     fn tells_only_what_is_new_in_the_logs() {
         let mut told = Told::default();
-        let roots = Roots {
-            claude: fixture(".claude"),
-            codex: fixture(".codex"),
-            agy: fixture(".gemini/antigravity-cli"),
-        };
+        let roots = sources::roots(&fixture(""));
         let first = look(&mut told, &roots);
-        assert_eq!(first[0], ("list", "8".to_owned()));
-        assert_eq!(first[1..].len(), 8);
+        assert_eq!(first[0], ("list", "12".to_owned()));
+        assert_eq!(first[1..].len(), 12);
         assert!(first[1..].iter().all(|(kind, _)| *kind == "read"));
         assert_eq!(look(&mut told, &roots), []);
 
         let dir = TempDir::new("tui-follow");
-        let project = dir.0.join("projects").join("C--dev");
+        let roots = sources::roots(&dir.0);
+        let project = roots.claude.join("projects").join("C--dev");
         fs::create_dir_all(&project).unwrap();
         let ids = ["1", "2"].map(|n| format!("c1a0de00-0000-4000-8000-00000000000{n}"));
         let write = |id: &str, messages: &[&str]| {
@@ -2093,12 +2101,6 @@ mod tests {
                 |text| json!({"type": "user", "cwd": "C:\\dev", "message": {"content": text}});
             let rows: Vec<_> = messages.iter().map(|text| row(text).to_string()).collect();
             fs::write(project.join(format!("{id}.jsonl")), rows.join("\n")).unwrap();
-        };
-        let nowhere = dir.0.join("nowhere");
-        let roots = Roots {
-            claude: dir.0.clone(),
-            codex: nowhere.clone(),
-            agy: nowhere,
         };
         let mut told = Told::default();
         let read = |title: &str| ("read", title.to_owned());
@@ -2131,12 +2133,7 @@ mod tests {
     #[test]
     fn follows_the_logs_until_it_is_dropped() {
         let dir = TempDir::new("tui-follow-stop");
-        let nowhere = dir.0.join("nowhere");
-        let roots = Roots {
-            claude: nowhere.clone(),
-            codex: nowhere.clone(),
-            agy: nowhere,
-        };
+        let roots = sources::roots(&dir.0.join("nowhere"));
         let (sender, news) = mpsc::channel();
         let tell = move |report| {
             let _ = sender.send(report);

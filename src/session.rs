@@ -8,6 +8,8 @@ pub enum Agent {
     Claude,
     Codex,
     Agy,
+    Kimi,
+    Copilot,
 }
 
 impl Agent {
@@ -16,6 +18,8 @@ impl Agent {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
             Agent::Agy => "agy",
+            Agent::Kimi => "kimi",
+            Agent::Copilot => "copilot",
         }
     }
 }

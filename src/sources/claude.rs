@@ -1,6 +1,7 @@
 //! Claude Code: `projects/<folder>/<id>.jsonl`.
 
 use std::path::{Path, PathBuf};
+use std::slice;
 
 use serde_json::Value;
 
@@ -13,7 +14,7 @@ pub fn list(root: &Path, known: &mut Known, all: bool) -> Vec<Found> {
         .flat_map(|project| super::entries(&project))
         .filter(|path| id(path).is_some())
         .collect();
-    known.sessions(&logs, |path| path, &[], all, |path| session(path))
+    known.sessions(&logs, slice::from_ref, &[], all, |path| session(path))
 }
 
 /// `None` if it is not the log of a session: subagents live in subfolders or in files with

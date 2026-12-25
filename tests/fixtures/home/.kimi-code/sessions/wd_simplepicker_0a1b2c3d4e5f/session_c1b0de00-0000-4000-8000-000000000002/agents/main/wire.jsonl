@@ -1,0 +1,7 @@
+{"type":"metadata","protocol_version":"1.4","created_at":1797843600000}
+{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"The whole text of a skill"}],"origin":{"kind":"skill_activation","activationId":"1","skillName":"review","skillArgs":"src/orders","trigger":"user-slash","skillPath":"x","skillSource":"user"},"turnId":0,"time":1797843600000}
+{"type":"turn.ended","agentId":"main","turnId":0,"reason":"completed","durationMs":33,"time":1797843600000}
+{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"The model has loaded a skill"}],"origin":{"kind":"skill_activation","activationId":"2","skillName":"other","trigger":"model-tool"},"turnId":0,"time":1797843600000}
+{"type":"turn.ended","agentId":"main","turnId":0,"reason":"completed","durationMs":33,"time":1797843600000}
+{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"проверь ещё раз"}],"origin":{"kind":"user"},"turnId":0,"time":1797843600000}
+{"type":"turn.ended","agentId":"main","turnId":0,"reason":"completed","durationMs":33,"time":1797843600000}

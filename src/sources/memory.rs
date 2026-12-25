@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use super::{Roots, agy, at_once, claude, codex};
+use super::{Roots, agy, at_once, claude, codex, copilot, kimi};
 use crate::session::Session;
 
 /// A log that has changed within this time may be in use now, so it is checked every time.
@@ -19,6 +19,13 @@ pub type Stamp = Option<(SystemTime, u64)>;
 fn stamp(path: &Path) -> Stamp {
     let about = fs::metadata(path).ok()?;
     Some((about.modified().ok()?, about.len()))
+}
+
+/// The same for a log and the files next to it: the last change and the whole size.
+fn stamp_all(files: &[PathBuf]) -> Stamp {
+    let (log, others) = files.split_first()?;
+    let others = others.iter().filter_map(|file| stamp(file));
+    Some(others.fold(stamp(log)?, |a, b| (a.0.max(b.0), a.1 + b.1)))
 }
 
 /// A session and its current log at that moment. If it is equal to an earlier one,
@@ -35,6 +42,8 @@ pub struct Memory {
     claude: Known,
     codex: Known,
     agy: Known,
+    kimi: Known,
+    copilot: Known,
 }
 
 impl Memory {
@@ -45,6 +54,8 @@ impl Memory {
             let claude = scope.spawn(|| claude::list(&roots.claude, &mut self.claude, all));
             let codex = scope.spawn(|| codex::list(&roots.codex, &mut self.codex, all));
             let mut found = agy::list(&roots.agy, &mut self.agy, all);
+            found.extend(kimi::list(&roots.kimi, &mut self.kimi, all));
+            found.extend(copilot::list(&roots.copilot, &mut self.copilot, all));
             found.extend(claude.join().expect("claude source"));
             found.extend(codex.join().expect("codex source"));
             found
@@ -67,25 +78,26 @@ struct Seen {
 }
 
 impl Seen {
-    fn is_current(&self, path: &Path, all: bool, now: SystemTime) -> bool {
+    fn is_current(&self, files: &[PathBuf], all: bool, now: SystemTime) -> bool {
         let is_quiet = self.stamp.is_some_and(|(changed, _)| {
             let passed = now.duration_since(changed);
             passed.is_ok_and(|passed| passed > IN_USE)
         });
         // A session can go on from an older log, and that one can be packed or unpacked.
         let mut logs = self.session.iter().flat_map(|session| &session.logs);
-        (is_quiet && !all || self.stamp == stamp(path))
-            && logs.all(|log| log.path == path || log.path.exists())
+        (is_quiet && !all || self.stamp == stamp_all(files))
+            && logs.all(|log| files.contains(&log.path) || log.path.exists())
     }
 }
 
 impl Known {
-    /// The sessions in these logs. `read` is asked only about what is new or has changed.
+    /// The sessions in these logs. `files` gives a log and what else tells about its session.
+    /// `read` is asked only about what is new or has changed.
     /// Everything is read again if one of the `common` files has changed.
     pub fn sessions<T: Sync>(
         &mut self,
         logs: &[T],
-        path: impl Fn(&T) -> &Path + Sync,
+        files: impl Fn(&T) -> &[PathBuf] + Sync,
         common: &[PathBuf],
         all: bool,
         read: impl Fn(&T) -> Option<Session> + Sync,
@@ -99,19 +111,19 @@ impl Known {
         let now = SystemTime::now();
         let mut changed = Vec::new();
         for log in logs {
-            match old.remove_entry(path(log)) {
-                Some((path, seen)) if seen.is_current(&path, all, now) => {
+            match old.remove_entry(&files(log)[0]) {
+                Some((path, seen)) if seen.is_current(files(log), all, now) => {
                     self.logs.insert(path, seen);
                 }
                 _ => changed.push(log),
             }
         }
         self.logs.extend(at_once(&changed, |log| {
-            let path = path(log);
+            let files = files(log);
             // What is written during the reading will be seen the next time.
-            let stamp = stamp(path);
+            let stamp = stamp_all(files);
             let session = read(log);
-            (path.to_owned(), Seen { stamp, session })
+            (files[0].clone(), Seen { stamp, session })
         }));
         let found = |seen: &Seen| {
             Some(Found {
@@ -126,6 +138,7 @@ impl Known {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::slice;
     use std::sync::Mutex;
 
     use super::*;
@@ -148,12 +161,9 @@ mod tests {
         let look = |names: &[&str], all| {
             let logs: Vec<_> = names.iter().map(|name| file(name)).collect();
             let read = Mutex::new(Vec::new());
-            let found = known.borrow_mut().sessions(
-                &logs,
-                |path| path,
-                &common,
-                all,
-                |path| {
+            let found = known
+                .borrow_mut()
+                .sessions(&logs, slice::from_ref, &common, all, |path| {
                     let name = path.file_name().unwrap().to_str().unwrap();
                     read.lock().unwrap().push(name.to_owned());
                     let title = fs::read_to_string(path).ok()?;
@@ -167,8 +177,7 @@ mod tests {
                         updated: SystemTime::UNIX_EPOCH,
                         logs: logs.map(|path| Log { path, until: None }).into(),
                     })
-                },
-            );
+                });
             let mut read = read.into_inner().unwrap();
             read.sort();
             let mut titles: Vec<_> = found.into_iter().map(|f| f.session.title).collect();

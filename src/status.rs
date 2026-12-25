@@ -19,17 +19,17 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tungstenite::{Message, WebSocket};
 
 use crate::launch;
 use crate::session::{Agent, Status};
-use crate::sources::Roots;
+use crate::sources::{self, Roots, copilot, kimi};
 
 /// The agents that can be asked.
-pub const AGENTS: [Agent; 2] = [Agent::Claude, Agent::Codex];
+pub const AGENTS: [Agent; 4] = [Agent::Claude, Agent::Codex, Agent::Kimi, Agent::Copilot];
 const EVERY: Duration = Duration::from_secs(2);
 /// Claude Code is asked at least this often even if its files stay the same: a process that was
 /// killed leaves them as they were.
@@ -61,6 +61,32 @@ pub struct Open {
     /// It waits for you, but no program has it open. Claude Code lists such background sessions
     /// too, for example after the computer was turned off.
     pub asleep: bool,
+}
+
+impl Open {
+    /// `questions` are the kinds of what the agent asks you about.
+    fn new(is_working: bool, questions: &[String]) -> Self {
+        let mut reasons = Vec::new();
+        for kind in questions {
+            let reason = match kind.as_str() {
+                "approval" | "permission" | "exit_plan_mode" => "approval",
+                _ => "your answer",
+            };
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+        let status = match (is_working, reasons.is_empty()) {
+            (_, false) => Status::NeedsYou,
+            (true, _) => Status::Working,
+            (false, _) => Status::Ready,
+        };
+        Self {
+            status: Some(status),
+            reason: (!reasons.is_empty()).then(|| reasons.join(", ")),
+            asleep: false,
+        }
+    }
 }
 
 impl Report {
@@ -139,6 +165,14 @@ fn ask(agent: Agent, roots: &Roots) -> Report {
     let open = match agent {
         Agent::Claude => launch::program(agent).and_then(|program| claude(&program, PATIENCE)),
         Agent::Codex => codex(&roots.codex, PATIENCE, &CODEX_CHANGED),
+        Agent::Copilot => copilot(&roots.copilot),
+        // It tells only about the sessions it is busy with.
+        Agent::Kimi => {
+            return Report {
+                answered: false,
+                open: kimi(&roots.kimi),
+            };
+        }
         Agent::Agy => None,
     };
     let mut report = Report {
@@ -410,6 +444,102 @@ fn locked(codex: &Path) -> Vec<String> {
         .collect()
 }
 
+/// How much of a log to look at for an open question. One question can hold a whole file.
+const LAST_TURN: u64 = 1024 * 1024;
+
+/// Kimi Code locks a session while it is busy with it, also when it waits for you. A few seconds
+/// after the answer the lock is gone, even if the window stays open.
+fn kimi(root: &Path) -> HashMap<String, Open> {
+    let open = |lock: PathBuf| {
+        let id = lock
+            .file_name()?
+            .to_str()?
+            .strip_suffix(".lock")?
+            .to_owned();
+        let holder: Value = serde_json::from_slice(&fs::read(&lock).ok()?).ok()?;
+        let since = UNIX_EPOCH + Duration::from_millis(holder["startedAt"].as_u64()?);
+        if !is_running(holder["pid"].as_u64()?.try_into().ok()?, since) {
+            return None;
+        }
+        let turns = kimi::wires(root, &id).into_iter();
+        let mut turns = turns.map(|wire| kimi::turn(&sources::end(&wire, LAST_TURN)));
+        let main = turns.next().unwrap_or_default();
+        // Subagents ask too.
+        let mut questions = main.questions;
+        questions.extend(turns.flat_map(|turn| turn.questions));
+        Some((id, Open::new(!main.is_over, &questions)))
+    };
+    let locks = fs::read_dir(root.join("locks").join("sessions"));
+    let locks = locks.into_iter().flatten().flatten();
+    locks.filter_map(|lock| open(lock.path())).collect()
+}
+
+/// GitHub Copilot CLI keeps a list of its open sessions. Each of them also has a file with
+/// the number of the process in its name: without the process it was not closed properly.
+fn copilot(root: &Path) -> Option<HashMap<String, Open>> {
+    let list = fs::read(root.join("open-sessions-state.json")).ok()?;
+    let list: Value = serde_json::from_slice(&list).ok()?;
+    let is_open = |id: &str| {
+        let files = fs::read_dir(root.join("session-state").join(id));
+        files.into_iter().flatten().flatten().any(|file| {
+            let name = file.file_name();
+            let process = name.to_str().and_then(|name| {
+                let process = name.strip_prefix("inuse.")?.strip_suffix(".lock")?;
+                process.parse().ok()
+            });
+            let since = file.metadata().and_then(|about| about.modified());
+            matches!((process, since), (Some(id), Ok(since)) if is_running(id, since))
+        })
+    };
+    let open = |(id, about): (&String, &Value)| {
+        // The ID becomes a part of a path.
+        let is_id = id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+        if !is_id || !is_open(id) {
+            return None;
+        }
+        let Some(is_working) = about["working"].as_bool() else {
+            return Some((id.clone(), Open::default()));
+        };
+        let questions = match is_working {
+            true => copilot::questions(&sources::end(&copilot::log(root, id), LAST_TURN)),
+            false => Vec::new(),
+        };
+        Some((id.clone(), Open::new(is_working, &questions)))
+    };
+    Some(list.as_object()?.iter().filter_map(open).collect())
+}
+
+/// Whether this process still runs. One that was started later only has got the same number.
+fn is_running(process: u32, since: SystemTime) -> bool {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const STILL_ACTIVE: u32 = 259;
+    // From 1601 to 1970, in the units of Windows: 100 nanoseconds.
+    const UNIX_EPOCH_IN_WINDOWS: u64 = 116_444_736_000_000_000;
+    // The times of files and of processes can differ a little.
+    const TOLERANCE: Duration = Duration::from_secs(2);
+    // SAFETY: only numbers are passed, the new handle belongs to nobody else. The pointers point
+    // to values of the right size.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
+        if handle.is_null() {
+            // It runs, but as an administrator.
+            return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+        }
+        let handle = OwnedHandle::from_raw_handle(handle);
+        let (mut code, mut times) = (0, [0_u64; 4]);
+        let [started, ended, kernel, user] = &mut times;
+        if GetExitCodeProcess(handle.as_raw_handle(), &mut code) == 0
+            || GetProcessTimes(handle.as_raw_handle(), started, ended, kernel, user) == 0
+        {
+            return false;
+        }
+        let started = times[0].saturating_sub(UNIX_EPOCH_IN_WINDOWS);
+        let started = UNIX_EPOCH + Duration::from_micros(started / 10);
+        code == STILL_ACTIVE && started <= since + TOLERANCE
+    }
+}
+
 /// Starts a program that is not seen and cannot touch this console: it gets one of its own.
 /// It ends together with everything it has started when the time is up or the second value dropped.
 fn start(command: &mut Command, patience: Duration) -> io::Result<(Child, Sender<()>)> {
@@ -429,6 +559,15 @@ unsafe extern "system" {
     fn CreateJobObjectW(security: *const c_void, name: *const u16) -> RawHandle;
     fn SetInformationJobObject(job: RawHandle, class: i32, info: *const c_void, len: u32) -> i32;
     fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, process: u32) -> RawHandle;
+    fn GetExitCodeProcess(process: RawHandle, code: *mut u32) -> i32;
+    fn GetProcessTimes(
+        process: RawHandle,
+        started: *mut u64,
+        ended: *mut u64,
+        kernel: *mut u64,
+        user: *mut u64,
+    ) -> i32;
 }
 
 /// The program and everything it starts. All of them end when the handle is closed,
@@ -660,6 +799,146 @@ mod tests {
         assert!(count(LATER, |_| None, true) > 2);
         assert!(count(LATER, |_| Some(7), false) > 2);
         assert!(count(SOON, |_| Some(7), true) > 2);
+    }
+
+    /// Milliseconds since 1970.
+    fn millis(time: SystemTime) -> u128 {
+        time.duration_since(UNIX_EPOCH).unwrap().as_millis()
+    }
+
+    #[test]
+    fn knows_which_processes_run() {
+        let now = SystemTime::now();
+        assert!(is_running(std::process::id(), now));
+        // This one has only got the number of a process that ran an hour ago.
+        assert!(!is_running(
+            std::process::id(),
+            now - Duration::from_secs(3600)
+        ));
+        let mut child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        child.wait().unwrap();
+        assert!(!is_running(child.id(), SystemTime::now()));
+    }
+
+    #[test]
+    fn asks_kimi() {
+        let dir = TempDir::new("status-kimi");
+        let locks = dir.0.join("locks").join("sessions");
+        assert_eq!(kimi(&dir.0), HashMap::new());
+        fs::create_dir_all(&locks).unwrap();
+        let me = std::process::id();
+        let session = |name: &str, process: u32, since: SystemTime, logs: &[(&str, &str)]| {
+            let id = format!("session_{name}");
+            let lock = json!({"version": 1, "pid": process, "startedAt": millis(since) as u64});
+            fs::write(locks.join(format!("{id}.lock")), lock.to_string()).unwrap();
+            for (agent, log) in logs {
+                let agent = dir
+                    .0
+                    .join("sessions/project")
+                    .join(&id)
+                    .join("agents")
+                    .join(agent);
+                fs::create_dir_all(&agent).unwrap();
+                fs::write(agent.join("wire.jsonl"), log).unwrap();
+            }
+        };
+        let now = SystemTime::now();
+        let begin = r#"{"type":"turn.prompt"}"#;
+        let end = r#"{"type":"turn.ended"}"#;
+        let ask = r#"{"type":"interaction.request","id":"1","kind":"approval"}"#;
+        session("works", me, now, &[("main", begin)]);
+        session("asks", me, now, &[("main", &format!("{begin}\n{ask}"))]);
+        session(
+            "subagent asks",
+            me,
+            now,
+            &[("main", begin), ("agent-0", ask)],
+        );
+        session("done", me, now, &[("main", &format!("{begin}\n{end}"))]);
+        session("no log", me, now, &[]);
+        // The computer was turned off, and now another process has this number.
+        session(
+            "cut",
+            me,
+            now - Duration::from_secs(3600),
+            &[("main", begin)],
+        );
+        fs::write(locks.join("session_broken.lock"), "\0\0").unwrap();
+        fs::write(locks.join("session_works.lock.tmp-1"), "{}").unwrap();
+        let expected = [
+            ("works", open(Status::Working, None)),
+            ("asks", open(Status::NeedsYou, Some("approval"))),
+            ("subagent asks", open(Status::NeedsYou, Some("approval"))),
+            ("done", open(Status::Ready, None)),
+            ("no log", open(Status::Working, None)),
+        ];
+        let expected = expected.map(|(name, open)| (format!("session_{name}"), open));
+        assert_eq!(kimi(&dir.0), HashMap::from(expected));
+        // Nothing is known about the sessions that are not listed.
+        let report = ask_kimi(&dir.0);
+        assert_eq!(report.status("session_cut"), None);
+        assert_eq!(report.status("session_works"), Some(Status::Working));
+    }
+
+    fn ask_kimi(root: &Path) -> Report {
+        let mut roots = sources::roots(root);
+        roots.kimi = root.to_owned();
+        ask(Agent::Kimi, &roots)
+    }
+
+    #[test]
+    fn asks_copilot() {
+        let dir = TempDir::new("status-copilot");
+        // An older version has no such list.
+        assert_eq!(copilot(&dir.0), None);
+        let id = |n: usize| format!("c0b0de00-0000-4000-8000-00000000000{n}");
+        let me = std::process::id();
+        let asks = r#"{"type":"user_input.requested","data":{"requestId":"1"}}"#;
+        let sessions = [
+            (
+                me,
+                json!({"working": true}),
+                "",
+                Some(open(Status::Working, None)),
+            ),
+            (
+                me,
+                json!({"working": true}),
+                asks,
+                Some(open(Status::NeedsYou, Some("your answer"))),
+            ),
+            // A question from the last time.
+            (
+                me,
+                json!({"working": false}),
+                asks,
+                Some(open(Status::Ready, None)),
+            ),
+            (me, json!({}), "", Some(Open::default())),
+            // It was not closed properly.
+            (u32::MAX, json!({"working": true}), "", None),
+        ];
+        let mut list = serde_json::Map::new();
+        let mut expected = HashMap::new();
+        for (n, (process, about, log, open)) in sessions.into_iter().enumerate() {
+            let session = dir.0.join("session-state").join(id(n));
+            fs::create_dir_all(&session).unwrap();
+            fs::write(session.join(format!("inuse.{process}.lock")), "").unwrap();
+            fs::write(session.join("events.jsonl"), log).unwrap();
+            list.insert(id(n), about);
+            expected.extend(open.map(|open| (id(n), open)));
+        }
+        // Neither has a folder.
+        for other in ["../../secret", "c0b0de00-0000-4000-8000-0000000000ff"] {
+            list.insert(other.to_owned(), json!({"working": true}));
+        }
+        let file = dir.0.join("open-sessions-state.json");
+        fs::write(&file, Value::Object(list).to_string()).unwrap();
+        assert_eq!(copilot(&dir.0), Some(expected));
+        fs::write(&file, "{}").unwrap();
+        assert_eq!(copilot(&dir.0), Some(HashMap::new()));
+        fs::write(&file, "").unwrap();
+        assert_eq!(copilot(&dir.0), None);
     }
 
     /// Input and output of the two ends of a talk as one connection.

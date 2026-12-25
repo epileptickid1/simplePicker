@@ -35,7 +35,9 @@ fn search_path() -> (OsString, String) {
 fn command_in(session: &Session, path: &OsStr, pathext: &str) -> Result<Command, String> {
     let (agent, id) = (session.agent.name(), session.id.as_str());
     // A leading hyphen would turn the ID into an option.
-    let safe = id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let safe = id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
     if !safe || id.is_empty() || id.starts_with('-') {
         return Err(format!("unexpected session ID: {id:?}"));
     }
@@ -48,11 +50,15 @@ fn command_in(session: &Session, path: &OsStr, pathext: &str) -> Result<Command,
     let program = find(agent, path, pathext).ok_or_else(|| format!("{agent} not found in PATH"))?;
 
     let mut command = Command::new(program);
-    command.current_dir(&session.cwd).args(match session.agent {
-        Agent::Claude => ["--resume", id],
-        Agent::Codex => ["resume", id],
-        Agent::Agy => ["--conversation", id],
-    });
+    command.current_dir(&session.cwd);
+    match session.agent {
+        Agent::Claude => command.args(["--resume", id]),
+        Agent::Codex => command.args(["resume", id]),
+        Agent::Agy => command.args(["--conversation", id]),
+        Agent::Kimi => command.args(["--session", id]),
+        // The value is optional, so it has to be in the same argument.
+        Agent::Copilot => command.arg(format!("--resume={id}")),
+    };
     // Windows Terminal shows all colors, but does not say so.
     command.env("COLORTERM", "truecolor");
     Ok(command)
@@ -168,19 +174,24 @@ mod tests {
         let folder = dir.0.join("my project (1) & co");
         fs::create_dir(&folder).unwrap();
         // Each fake agent writes down how it was started.
-        for agent in ["claude", "codex", "agy"] {
+        for agent in ["claude", "codex", "agy", "kimi", "copilot"] {
             let script = "@echo off\r\n(echo %*& cd& echo %COLORTERM%)> \"%~dpn0.txt\"\r\n";
             fs::write(dir.0.join(format!("{agent}.cmd")), script).unwrap();
         }
-        for (agent, args) in [
-            (Agent::Claude, format!("--resume {ID}")),
-            (Agent::Codex, format!("resume {ID}")),
-            (Agent::Agy, format!("--conversation {ID}")),
+        let kimi = format!("session_{ID}");
+        for (agent, id, args) in [
+            (Agent::Claude, ID, format!("--resume {ID}")),
+            (Agent::Codex, ID, format!("resume {ID}")),
+            (Agent::Agy, ID, format!("--conversation {ID}")),
+            (Agent::Kimi, &kimi, format!("--session {kimi}")),
+            (Agent::Copilot, ID, format!("--resume={ID}")),
         ] {
-            let session = session(agent, ID, folder.clone());
+            let session = session(agent, id, folder.clone());
             let command = command_in(&session, dir.0.as_os_str(), PATHEXT).unwrap();
             assert_eq!(run(command), Ok(()));
             let seen = fs::read_to_string(dir.0.join(format!("{}.txt", agent.name()))).unwrap();
+            // An argument with a sign like `=` is quoted for a batch file.
+            let seen = seen.replace('"', "");
             let seen: Vec<_> = seen.lines().map(str::trim_end).collect();
             assert_eq!(seen, [args.as_str(), folder.to_str().unwrap(), "truecolor"]);
         }

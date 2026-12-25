@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::LazyLock;
 
 use serde_json::Value;
@@ -36,7 +37,13 @@ pub fn list(root: &Path, known: &mut Known, all: bool) -> Vec<Found> {
     let current: Vec<_> = current.into_values().collect();
     let common = [index.clone()];
     let read = |rollout: &&Rollout| session(rollout, &rollouts, &names);
-    known.sessions(&current, |rollout| &rollout.path, &common, all, read)
+    known.sessions(
+        &current,
+        |rollout| slice::from_ref(&rollout.path),
+        &common,
+        all,
+        read,
+    )
 }
 
 /// Collects log files by rollout ID.

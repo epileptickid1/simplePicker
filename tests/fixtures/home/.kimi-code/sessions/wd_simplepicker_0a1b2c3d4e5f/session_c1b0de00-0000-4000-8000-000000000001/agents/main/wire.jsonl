@@ -1,0 +1,8 @@
+{"type":"metadata","protocol_version":"1.4","created_at":1797843600000}
+{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"разбери wire.jsonl"}],"origin":{"kind":"user"},"turnId":0,"time":1797843600000}
+{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"разбери wire.jsonl"}],"toolCalls":[],"origin":{"kind":"user"}},"time":1797843600000}
+{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"injected, not typed: turn.prompt"}],"toolCalls":[],"origin":{"kind":"injection"}},"time":1797843600000}
+{"type":"interaction.request","agentId":"main","id":"approval_1","kind":"approval","toolCallId":"call_1","request":{"toolName":"Bash","action":"Running: dir"},"time":1797843600000}
+{"type":"interaction.resolved","agentId":"main","id":"approval_1","response":{"decision":"approved"},"time":1797843600000}
+{"type":"turn.steer","agentId":"main","input":[{"type":"text","text":"и ещё turn.steer"}],"origin":{"kind":"user"},"turnId":0,"time":1797843600000}
+{"type":"turn.ended","agentId":"main","turnId":0,"reason":"completed","durationMs":33,"time":1797843600000}

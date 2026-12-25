@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::LazyLock;
 
 use serde_json::Value;
@@ -31,7 +32,7 @@ pub fn list(root: &Path, known: &mut Known, all: bool) -> Vec<Found> {
         let about = &metadata["conversations"][id.as_str()];
         session(root, id, path, about)
     };
-    known.sessions(&logs, |(_, path)| path, &common, all, read)
+    known.sessions(&logs, |(_, path)| slice::from_ref(path), &common, all, read)
 }
 
 fn session(root: &Path, id: &str, path: &Path, about: &Value) -> Option<Session> {

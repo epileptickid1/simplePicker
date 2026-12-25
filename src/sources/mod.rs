@@ -6,6 +6,8 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod copilot;
+pub mod kimi;
 pub mod memory;
 
 use std::env;
@@ -38,6 +40,8 @@ pub struct Roots {
     pub claude: PathBuf,
     pub codex: PathBuf,
     pub agy: PathBuf,
+    pub kimi: PathBuf,
+    pub copilot: PathBuf,
 }
 
 impl Roots {
@@ -52,6 +56,8 @@ impl Roots {
             claude: root("CLAUDE_CONFIG_DIR", ".claude"),
             codex: root("CODEX_HOME", ".codex"),
             agy: home.join(".gemini").join("antigravity-cli"),
+            kimi: root("KIMI_CODE_HOME", ".kimi-code"),
+            copilot: root("COPILOT_HOME", ".copilot"),
         })
     }
 }
@@ -62,6 +68,8 @@ pub fn load(session: &Session) -> Details {
         Agent::Claude => claude::load(session),
         Agent::Codex => codex::load(session),
         Agent::Agy => agy::load(session),
+        Agent::Kimi => kimi::load(session),
+        Agent::Copilot => copilot::load(session),
     }
 }
 
@@ -161,11 +169,16 @@ impl Lines {
 
 /// Whole lines from the end of an uncompressed log.
 fn tail(path: &Path) -> Vec<u8> {
+    end(path, TAIL_BYTES)
+}
+
+pub fn end(path: &Path, limit: u64) -> Vec<u8> {
     let read = || -> io::Result<Vec<u8>> {
         let mut file = File::open(path)?;
-        let from = file.metadata()?.len().saturating_sub(TAIL_BYTES);
+        let len = file.metadata()?.len();
+        let from = len.saturating_sub(limit);
         file.seek(SeekFrom::Start(from))?;
-        let mut bytes = Vec::with_capacity(TAIL_BYTES as usize + 1);
+        let mut bytes = Vec::with_capacity(len.min(limit) as usize + 1);
         file.read_to_end(&mut bytes)?;
         if from > 0 {
             // The first line is cut.
@@ -279,6 +292,18 @@ fn list_once(
 ) -> Vec<Session> {
     let found = list(root, &mut memory::Known::default(), true);
     found.into_iter().map(|found| found.session).collect()
+}
+
+/// The folders of the agents in a home folder.
+#[cfg(test)]
+pub fn roots(home: &Path) -> Roots {
+    Roots {
+        claude: home.join(".claude"),
+        codex: home.join(".codex"),
+        agy: home.join(".gemini/antigravity-cli"),
+        kimi: home.join(".kimi-code"),
+        copilot: home.join(".copilot"),
+    }
 }
 
 /// Made-up sessions for tests.
@@ -430,14 +455,6 @@ mod tests {
         found.into_iter().map(|found| found.session).collect()
     }
 
-    fn roots(home: &Path) -> Roots {
-        Roots {
-            claude: home.join(".claude"),
-            codex: home.join(".codex"),
-            agy: home.join(".gemini/antigravity-cli"),
-        }
-    }
-
     /// Everything that is known about the sessions after all is read, except when they were
     /// active: the copies of the logs are new.
     fn known(home: &Path) -> Vec<(Session, Vec<String>)> {
@@ -469,6 +486,8 @@ mod tests {
 {"type":"user","message":{"content":"after the cut"},"origin":{"kind":"human"}}
 {"ordinal":999,"type":"event_msg","payload":{"item":{"type":"UserMessage","content":[{"type":"text","text":"after the cut"}]}}}
 {"type":"USER_INPUT","content":"<USER_REQUEST>after the cut</USER_REQUEST>"}
+{"type":"turn.prompt","input":[{"type":"text","text":"after the cut"}],"origin":{"kind":"user"}}
+{"type":"user.message","data":{"content":"after the cut"}}
 "#;
         for (n, cut) in cuts().iter().enumerate() {
             let dir = TempDir::new(&format!("cut-{n}"));
@@ -511,7 +530,12 @@ mod tests {
             for left in [vec![0; text.len()], Vec::new()] {
                 fs::write(&file, left).unwrap();
                 let now = known(&dir.0);
-                let others = |s: &Session| s.logs.iter().all(|log| log.path != file);
+                // Some agents keep a session in a folder of its own, with a description next to the log.
+                let is_own = |s: &Session| {
+                    s.logs.iter().any(|log| log.path == file)
+                        || file.iter().any(|dir| dir == s.id.as_str())
+                };
+                let others = |s: &Session| !is_own(s);
                 for (session, prompts) in whole.iter().filter(|(s, _)| others(s)) {
                     let same = now.iter().find(|(s, _)| s.id == session.id);
                     let (_, now) =
@@ -542,6 +566,11 @@ null
 {"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":null}}
 {"type":"USER_INPUT","content":{}}
 {"type":"USER_INPUT","content":"<USER_REQUEST></USER_REQUEST>"}
+{"type":"turn.prompt"}
+{"type":"turn.prompt","input":7,"origin":{"kind":"user"}}
+{"type":"turn.steer","input":[],"origin":{"kind":"skill_activation","trigger":"user-slash"}}
+{"type":"user.message"}
+{"type":"user.message","data":{"content":[]}}
 {"type":"user","message":{"content":"cut"#;
         let dir = TempDir::new("broken");
         copy(&fixture(""), &dir.0, broken);
@@ -559,13 +588,7 @@ null
 
     #[test]
     fn missing_agents_give_an_empty_list() {
-        let nowhere = fixture("nowhere");
-        let roots = Roots {
-            claude: nowhere.clone(),
-            codex: nowhere.clone(),
-            agy: nowhere,
-        };
-        assert!(list(&roots).is_empty());
+        assert!(list(&roots(&fixture("nowhere"))).is_empty());
     }
 
     /// What has been listed before must not change what is listed now.
@@ -585,8 +608,8 @@ null
             assert_eq!(now, sorted(memory::Memory::default().list(&roots, true)));
             now
         };
-        let before = check(8);
-        assert_eq!(check(8), before);
+        let before = check(12);
+        assert_eq!(check(12), before);
 
         let append = |file: PathBuf, text: &str| {
             let text = fs::read_to_string(&file).unwrap_or_default() + text + "\n";
@@ -599,26 +622,26 @@ null
         let id = &codex.unwrap().session.id;
         let name = format!(r#"{{"id":"{id}","thread_name":"another name"}}"#);
         append(roots.codex.join("session_index.jsonl"), &name);
-        let now = check(8);
+        let now = check(12);
         assert!(now.iter().any(|f| f.session.title == "another name"));
         fs::remove_file(roots.agy.join("cache/conversation_metadata.json")).unwrap();
-        assert_ne!(check(8), now);
+        assert_ne!(check(12), now);
 
         // A chat that is started: first there is only a folder, then a log without messages.
         let id = "c1a0de00-0000-4000-8000-0000000000ff";
         let log = roots.claude.join(format!("projects/C--dev-new/{id}.jsonl"));
         fs::create_dir_all(log.parent().unwrap()).unwrap();
-        check(8);
+        check(12);
         append(log.clone(), r#"{"type":"mode","cwd":"C:\\dev\\new"}"#);
-        check(8);
+        check(12);
         let message = r#"{"type":"user","message":{"content":"hello"},"cwd":"C:\\dev\\new"}"#;
         append(log.clone(), message);
-        let now = check(9);
+        let now = check(13);
         assert!(now.iter().any(|f| f.session.title == "hello"));
         // A later message does not change the title, but the log is not the same.
         append(log.clone(), message);
-        assert_ne!(check(9), now);
+        assert_ne!(check(13), now);
         fs::remove_file(log).unwrap();
-        check(8);
+        check(12);
     }
 }

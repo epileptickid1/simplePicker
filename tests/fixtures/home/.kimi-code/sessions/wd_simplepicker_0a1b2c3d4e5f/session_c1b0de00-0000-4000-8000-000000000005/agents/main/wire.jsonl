@@ -1,0 +1,2 @@
+{"type":"metadata","protocol_version":"1.4","created_at":1797843600000}
+{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"child"}],"origin":{"kind":"user"},"turnId":0,"time":1797843600000}
