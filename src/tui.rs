@@ -40,13 +40,14 @@ const TABS: [(&str, Option<Status>); 5] = [
     ("Ready", Some(Status::Ready)),
     ("Inactive", Some(Status::Inactive)),
 ];
-const AGENTS: [Option<Agent>; 6] = [
+const AGENTS: [Option<Agent>; 7] = [
     None,
     Some(Agent::Claude),
     Some(Agent::Codex),
     Some(Agent::Agy),
     Some(Agent::Kimi),
     Some(Agent::Copilot),
+    Some(Agent::OpenCode),
 ];
 const PAGE: usize = 10;
 /// Narrower windows have no preview.
@@ -90,6 +91,7 @@ fn agent_color(agent: Agent) -> Color {
         Agent::Agy => Color::Rgb(0xc3, 0xa0, 0xe8),
         Agent::Kimi => Color::Rgb(0xe8, 0x92, 0xb4),
         Agent::Copilot => Color::Rgb(0x6f, 0xc9, 0xc0),
+        Agent::OpenCode => Color::Rgb(0xb4, 0xc4, 0x72),
     }
 }
 
@@ -587,11 +589,10 @@ impl App {
         report.status(&session.id)
     }
 
-    /// Whether the agent has said in this round which sessions are open.
-    /// There is nothing to wait for if it never does.
+    /// Whether the agent has been asked in this round which sessions are open.
     fn heard(&self, agent: Agent) -> bool {
         let last = self.reports.get(&agent);
-        !status::AGENTS.contains(&agent) || last.is_some_and(|(round, _)| *round == self.round)
+        last.is_some_and(|(round, _)| *round == self.round)
     }
 
     /// Rebuilds the list from the sessions and the filters.
@@ -962,11 +963,11 @@ impl App {
             Span::styled(marker, base),
             circle(self.status(&item.session)),
             Span::raw(" "),
-            Span::styled(format!("{:<8}", agent.name()), agent_color(agent)),
+            Span::styled(format!("{:<9}", agent.name()), agent_color(agent)),
         ];
         // Then the title, the project if there are no groups, and the age.
         let project = if self.grouped { 0 } else { 13 };
-        let room = width.saturating_sub(12 + project + 5);
+        let room = width.saturating_sub(13 + project + 5);
         line.extend(self.cell(&item.session.title, room, base));
         if !self.grouped {
             line.push(Span::raw(" "));
@@ -1251,7 +1252,7 @@ mod tests {
         )
     }
 
-    /// No session is open.
+    /// No session of Claude Code and Codex is open, nothing is known about the others.
     fn app(items: Vec<Item>) -> App {
         let mut app = App::new(PathBuf::from(HERE));
         app.reading = false;
@@ -1260,6 +1261,9 @@ mod tests {
         app.filter();
         tell(&mut app, Agent::Claude, &[]);
         tell(&mut app, Agent::Codex, &[]);
+        for agent in [Agent::Agy, Agent::Kimi, Agent::Copilot, Agent::OpenCode] {
+            hear(&mut app, News::Statuses(0, agent, Report::default()));
+        }
         app
     }
 
@@ -1400,18 +1404,18 @@ mod tests {
 │ › █ search: title, project, your messages                  │                                     │
 ├────────────────────────────────────────────────────────────┼─────────────────────────────────────┤
 │ simplePicker  (current) ────────────────────────────────── │ Ядра на asm!: find_byte и           │
-│▎ ● claude  Ядра на asm!: find_byte и find_substr        4m │ find_substr                         │
-│  ● codex   Parser for rollout files                     2h │ ● working · claude                  │
-│    agy     TUI layout: две панели                       1d │                                     │
-│  ○ claude  Запуск .cmd на Windows                       2d │ folder  C:\dev\simplePicker         │
+│▎ ● claude   Ядра на asm!: find_byte и find_substr       4m │ find_substr                         │
+│  ● codex    Parser for rollout files                    2h │ ● working · claude                  │
+│    agy      TUI layout: две панели                      1d │                                     │
+│  ○ claude   Запуск .cmd на Windows                      2d │ folder  C:\dev\simplePicker         │
 │ game ───────────────────────────────────────────────────── │ branch  main                        │
-│  ● codex   Sprite batching                              8m │ updated 4m ago                      │
+│  ● codex    Sprite batching                             8m │ updated 4m ago                      │
 │ shop-api ───────────────────────────────────────────────── │                                     │
-│  ● claude  Fix auth middleware                         35m │ last prompt                         │
-│  ○ codex   Миграция таблицы orders                      1d │ напиши find_byte на AVX2 и тест на  │
+│  ● claude   Fix auth middleware                        35m │ last prompt                         │
+│  ○ codex    Миграция таблицы orders                     1d │ напиши find_byte на AVX2 и тест на  │
 │ labs ───────────────────────────────────────────────────── │ границе страницы, потом поиск       │
-│    agy     Лабораторна: комп’ютерні мережі              3d │ подстроки                           │
-│  ○ claude  Симплекс-метод, звіт                         5d │                                     │
+│    agy      Лабораторна: комп’ютерні мережі             3d │ подстроки                           │
+│  ○ claude   Симплекс-метод, звіт                        5d │                                     │
 └────────────────────────────────────────────────────────────┴─────────────────────────────────────┘
  ↑↓ move  Enter resume  Tab scope  Shift+Tab agent  Esc quit
  ←→ status  ^G group: project";
@@ -1429,11 +1433,11 @@ mod tests {
 ┌────────────────────────────────────────────────────────────┐
 │ › █ search: title, project, your messages                  │
 ├────────────────────────────────────────────────────────────┤
-│▎ ● claude  Ядра на asm!: find_byte и fin… simplePicker  4m │
-│  ● codex   Sprite batching                game          8m │
-│  ● claude  Fix auth middleware            shop-api     35m │
-│  ● codex   Parser for rollout files       simplePicker  2h │
-│    agy     TUI layout: две панели         simplePicker  1d │
+│▎ ● claude   Ядра на asm!: find_byte и fi… simplePicker  4m │
+│  ● codex    Sprite batching               game          8m │
+│  ● claude   Fix auth middleware           shop-api     35m │
+│  ● codex    Parser for rollout files      simplePicker  2h │
+│    agy      TUI layout: две панели        simplePicker  1d │
 └────────────────────────────────────────────────────────────┘
  ↑↓ move  Enter resume  Tab scope  Shift+Tab agent  Esc quit
  ←→ status  ^G group: none";
@@ -1446,20 +1450,20 @@ mod tests {
         write(&mut app, "и");
         let buf = draw(&mut app, 100, 28);
         let color = |text| cell(&buf, text).fg;
-        assert_eq!(color("● claude  Ядра"), GREEN);
-        assert_eq!(color("● claude  Fix"), YELLOW);
-        assert_eq!(color("● codex   Parser"), BLUE);
-        assert_eq!(color("○ codex   Миграция"), GRAY);
+        assert_eq!(color("● claude   Ядра"), GREEN);
+        assert_eq!(color("● claude   Fix"), YELLOW);
+        assert_eq!(color("● codex    Parser"), BLUE);
+        assert_eq!(color("○ codex    Миграция"), GRAY);
         assert_eq!(color("● working"), GREEN);
-        assert_eq!(color("claude  Fix"), agent_color(Agent::Claude));
-        assert_eq!(color("codex   Parser"), agent_color(Agent::Codex));
-        assert_eq!(color("agy     TUI"), agent_color(Agent::Agy));
+        assert_eq!(color("claude   Fix"), agent_color(Agent::Claude));
+        assert_eq!(color("codex    Parser"), agent_color(Agent::Codex));
+        assert_eq!(color("agy      TUI"), agent_color(Agent::Agy));
         assert_eq!(color("35m"), DIM);
 
         let background = |text| Some(cell(&buf, text).bg);
         for text in [
             "▎ ●",
-            "● claude  Ядра",
+            "● claude   Ядра",
             "Ядра на asm!: find_byte и find",
             " 4m ",
         ] {
@@ -1744,7 +1748,7 @@ mod tests {
             let circle = |y| buf[(3, y)].symbol().to_owned();
             (6..10).map(circle).collect()
         };
-        // All are closed. Agy never tells.
+        // All are closed. Agy does not answer.
         assert_eq!(circles(&mut app), "○○○ ");
         assert_eq!(app.counts, [4, 0, 0, 0, 3]);
 
@@ -1854,12 +1858,16 @@ mod tests {
         app.go_on();
         assert_eq!(app.message, None);
 
-        // Agy is never asked.
+        // Agy does not know, so there is nothing to wait for.
         app.tab = 0;
         app.filter();
         app.round += 1;
         press(&mut app, KeyCode::PageDown);
         press(&mut app, KeyCode::Enter);
+        assert!(app.checking);
+        let report = News::Statuses(app.round, Agent::Agy, Report::default());
+        hear(&mut app, report);
+        app.go_on();
         assert_eq!(app.message.as_deref(), Some(OPENED));
     }
 

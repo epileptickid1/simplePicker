@@ -1,11 +1,13 @@
 //! agy: `brain/<id>/.system_generated/logs/transcript_full.jsonl`,
 //! titles and folders are in `cache/conversation_metadata.json`.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::LazyLock;
 
+use rusqlite::{Connection, Result};
 use serde_json::Value;
 
 use super::memory::{Found, Known};
@@ -144,6 +146,56 @@ fn decode(text: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// What a conversation is doing. After a crash it stays as it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct State {
+    pub is_working: bool,
+    /// It or its subagent waits for your answer or permission.
+    pub needs_you: bool,
+}
+
+/// The states of all conversations.
+pub fn states(root: &Path) -> Option<HashMap<String, State>> {
+    let db = super::database(&root.join("conversation_summaries.db"))?;
+    read_states(&db).ok()
+}
+
+fn read_states(db: &Connection) -> Result<HashMap<String, State>> {
+    // This is how agy itself chooses what to show as active.
+    let mut rows = db.prepare(
+        "SELECT conversation_id, parent_conversation_id, has_waiting_steps != 0,
+            killed = 0 AND (not_fully_idle != 0 OR status IN ('CASCADE_RUN_STATUS_RUNNING',
+                'CASCADE_RUN_STATUS_BUSY', 'CASCADE_RUN_STATUS_CANCELING'))
+        FROM conversation_summaries",
+    )?;
+    let mut states = HashMap::new();
+    let mut parents = HashMap::new();
+    let mut rows = rows.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let state = State {
+            needs_you: row.get(2)?,
+            is_working: row.get(3)?,
+        };
+        states.insert(id.clone(), state);
+        parents.insert(id, row.get::<_, String>(1)?);
+    }
+    let asking = states.iter().filter(|(_, state)| state.needs_you);
+    let asking: Vec<_> = asking.map(|(id, _)| id.clone()).collect();
+    for mut id in &asking {
+        // A conversation is not idle while its subagents are busy. If it is, the question is old.
+        while let Some(parent) = parents.get(id)
+            && let Some(state) = states.get_mut(parent)
+            && state.is_working
+            && !state.needs_you
+        {
+            state.needs_you = true;
+            id = parent;
+        }
+    }
+    Ok(states)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +231,35 @@ mod tests {
             load(&sessions()[0]).prompts,
             ["сделай две панели", "превью справа,\nсписок слева"]
         );
+    }
+
+    #[test]
+    fn reads_the_states() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../tests/fixtures/agy.sql"))
+            .unwrap();
+        let states = read_states(&db).unwrap();
+        for (id, is_working, needs_you) in [
+            ("idle", false, false),
+            ("works", true, false),
+            ("stops", true, false),
+            ("killed", false, false),
+            ("asks", true, true),
+            ("has a subagent", true, true),
+            ("is over", false, false),
+            ("loop 2", true, true),
+        ] {
+            let state = State {
+                is_working,
+                needs_you,
+            };
+            assert_eq!(states[id], state, "{id}");
+        }
+        // An older version has no such column.
+        db.execute_batch("ALTER TABLE conversation_summaries DROP COLUMN has_waiting_steps")
+            .unwrap();
+        assert!(read_states(&db).is_err());
+        assert_eq!(super::states(&fixture(".gemini/antigravity-cli")), None);
     }
 
     #[test]

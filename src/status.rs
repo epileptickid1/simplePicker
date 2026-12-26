@@ -26,10 +26,16 @@ use tungstenite::{Message, WebSocket};
 
 use crate::launch;
 use crate::session::{Agent, Status};
-use crate::sources::{self, Roots, copilot, kimi};
+use crate::sources::{self, Roots, agy, copilot, kimi, opencode};
 
-/// The agents that can be asked.
-pub const AGENTS: [Agent; 4] = [Agent::Claude, Agent::Codex, Agent::Kimi, Agent::Copilot];
+pub const AGENTS: [Agent; 6] = [
+    Agent::Claude,
+    Agent::Codex,
+    Agent::Agy,
+    Agent::Kimi,
+    Agent::Copilot,
+    Agent::OpenCode,
+];
 const EVERY: Duration = Duration::from_secs(2);
 /// Claude Code is asked at least this often even if its files stay the same: a process that was
 /// killed leaves them as they were.
@@ -90,6 +96,14 @@ impl Open {
 }
 
 impl Report {
+    /// Nothing is known about the other sessions.
+    fn partial(open: HashMap<String, Open>) -> Self {
+        Self {
+            answered: false,
+            open,
+        }
+    }
+
     /// `None` if the status is not known.
     pub fn status(&self, id: &str) -> Option<Status> {
         match self.open.get(id) {
@@ -166,21 +180,17 @@ fn ask(agent: Agent, roots: &Roots) -> Report {
         Agent::Claude => launch::program(agent).and_then(|program| claude(&program, PATIENCE)),
         Agent::Codex => codex(&roots.codex, PATIENCE, &CODEX_CHANGED),
         Agent::Copilot => copilot(&roots.copilot),
-        // It tells only about the sessions it is busy with.
-        Agent::Kimi => {
-            return Report {
-                answered: false,
-                open: kimi(&roots.kimi),
-            };
-        }
-        Agent::Agy => None,
+        Agent::Agy => agy(&roots.agy),
+        // These two tell only about the sessions they are busy with.
+        Agent::Kimi => return Report::partial(kimi(&roots.kimi)),
+        Agent::OpenCode => return Report::partial(opencode(&roots.opencode, "opencode")),
     };
     let mut report = Report {
         answered: open.is_some(),
         open: open.unwrap_or_default(),
     };
     if agent == Agent::Codex {
-        for id in locked(&roots.codex) {
+        for id in locked(&roots.codex.join("thread-writer-locks")) {
             report.open.entry(id).or_default();
         }
     }
@@ -430,17 +440,65 @@ fn address(path: &Path) -> io::Result<[u8; 110]> {
     Ok(address)
 }
 
-/// The sessions that any Codex keeps open, also Codex Desktop, which does not use the shared
-/// server. Each has a locked file. Reading such a file fails, so nothing gets locked here.
-fn locked(codex: &Path) -> Vec<String> {
+/// The sessions with a locked file in this folder. That is how any Codex marks what it has open,
+/// also Codex Desktop, which does not use the shared server, and so does agy. Reading a locked file
+/// fails, so nothing gets locked here.
+fn locked(dir: &Path) -> Vec<String> {
     const ERROR_LOCK_VIOLATION: i32 = 33;
-    let files = fs::read_dir(codex.join("thread-writer-locks"));
+    let files = fs::read_dir(dir);
     let paths = files.into_iter().flatten().flatten().map(|f| f.path());
     paths
         .filter(|path| {
             fs::read(path).is_err_and(|e| e.raw_os_error() == Some(ERROR_LOCK_VIOLATION))
         })
         .filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned()))
+        .collect()
+}
+
+/// The windows of agy lock their conversations, and what they are doing is in a database. After
+/// a crash the database is out of date, but nothing is locked.
+fn agy(root: &Path) -> Option<HashMap<String, Open>> {
+    let locks = root.join("presence");
+    // An older version has no such folder.
+    if !locks.is_dir() {
+        return None;
+    }
+    let ids = locked(&locks);
+    if ids.is_empty() {
+        return Some(HashMap::new());
+    }
+    let states = agy::states(root).unwrap_or_default();
+    let open = |id: String| {
+        let status = states.get(&id).map(|state| match state {
+            // It does not say what it waits for.
+            state if state.needs_you => Status::NeedsYou,
+            state if state.is_working => Status::Working,
+            _ => Status::Ready,
+        });
+        let open = Open {
+            status,
+            ..Open::default()
+        };
+        (id, open)
+    };
+    Some(ids.into_iter().map(open).collect())
+}
+
+/// OpenCode does not tell which sessions are open, but its database has the answers that are not
+/// finished. One that was interrupted by a crash stays there, so it has to be newer than some
+/// OpenCode that runs now: a program whose file name begins with `program`.
+fn opencode(file: &Path, program: &str) -> HashMap<String, Open> {
+    let turns = || {
+        let since = file.exists().then(|| oldest(program))??;
+        opencode::turns(file, since)
+    };
+    let mut open: HashMap<String, Vec<String>> = HashMap::new();
+    for turn in turns().unwrap_or_default() {
+        let questions = open.entry(turn.session).or_default();
+        questions.extend(turn.questions);
+    }
+    let open = open.into_iter();
+    open.map(|(id, questions)| (id, Open::new(true, &questions)))
         .collect()
 }
 
@@ -511,20 +569,28 @@ fn copilot(root: &Path) -> Option<HashMap<String, Open>> {
 
 /// Whether this process still runs. One that was started later only has got the same number.
 fn is_running(process: u32, since: SystemTime) -> bool {
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const ERROR_ACCESS_DENIED: i32 = 5;
+    // The times of files and of processes can differ a little.
+    const TOLERANCE: Duration = Duration::from_secs(2);
+    match started(process) {
+        Ok(started) => started <= since + TOLERANCE,
+        // It runs, but as an administrator.
+        Err(e) => e.raw_os_error() == Some(ERROR_ACCESS_DENIED),
+    }
+}
+
+/// When a process was started. An error if it does not run.
+fn started(process: u32) -> io::Result<SystemTime> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
     // From 1601 to 1970, in the units of Windows: 100 nanoseconds.
     const UNIX_EPOCH_IN_WINDOWS: u64 = 116_444_736_000_000_000;
-    // The times of files and of processes can differ a little.
-    const TOLERANCE: Duration = Duration::from_secs(2);
     // SAFETY: only numbers are passed, the new handle belongs to nobody else. The pointers point
     // to values of the right size.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
         if handle.is_null() {
-            // It runs, but as an administrator.
-            return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+            return Err(io::Error::last_os_error());
         }
         let handle = OwnedHandle::from_raw_handle(handle);
         let (mut code, mut times) = (0, [0_u64; 4]);
@@ -532,12 +598,64 @@ fn is_running(process: u32, since: SystemTime) -> bool {
         if GetExitCodeProcess(handle.as_raw_handle(), &mut code) == 0
             || GetProcessTimes(handle.as_raw_handle(), started, ended, kernel, user) == 0
         {
-            return false;
+            return Err(io::Error::last_os_error());
+        }
+        if code != STILL_ACTIVE {
+            return Err(ErrorKind::NotFound.into());
         }
         let started = times[0].saturating_sub(UNIX_EPOCH_IN_WINDOWS);
-        let started = UNIX_EPOCH + Duration::from_micros(started / 10);
-        code == STILL_ACTIVE && started <= since + TOLERANCE
+        Ok(UNIX_EPOCH + Duration::from_micros(started / 10))
     }
+}
+
+/// When the oldest of the running programs whose names begin like this was started.
+fn oldest(name: &str) -> Option<SystemTime> {
+    const TH32CS_SNAPPROCESS: u32 = 2;
+    let is_wanted = |process: &Process| {
+        let mut start = process.name.iter().zip(name.bytes());
+        let is_same =
+            |(&a, b): (&u16, u8)| u8::try_from(a).is_ok_and(|a| a.eq_ignore_ascii_case(&b));
+        start.all(is_same)
+    };
+    let mut process = Process {
+        size: size_of::<Process>() as u32,
+        _uses: 0,
+        id: 0,
+        _heap: 0,
+        _others: [0; 5],
+        name: [0; 260],
+    };
+    let mut oldest = None;
+    // SAFETY: the new handle belongs to nobody else. `process` has the layout of PROCESSENTRY32W
+    // and tells its size.
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if all as isize == -1 {
+            return None;
+        }
+        let all = OwnedHandle::from_raw_handle(all);
+        let mut is_there = Process32FirstW(all.as_raw_handle(), &mut process) != 0;
+        while is_there {
+            if is_wanted(&process)
+                && let Ok(time) = started(process.id)
+            {
+                oldest = Some(oldest.map_or(time, |oldest: SystemTime| oldest.min(time)));
+            }
+            is_there = Process32NextW(all.as_raw_handle(), &mut process) != 0;
+        }
+    }
+    oldest
+}
+
+/// `PROCESSENTRY32W`.
+#[repr(C)]
+struct Process {
+    size: u32,
+    _uses: u32,
+    id: u32,
+    _heap: usize,
+    _others: [u32; 5],
+    name: [u16; 260],
 }
 
 /// Starts a program that is not seen and cannot touch this console: it gets one of its own.
@@ -560,6 +678,9 @@ unsafe extern "system" {
     fn SetInformationJobObject(job: RawHandle, class: i32, info: *const c_void, len: u32) -> i32;
     fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
     fn OpenProcess(access: u32, inherit: i32, process: u32) -> RawHandle;
+    fn CreateToolhelp32Snapshot(what: u32, process: u32) -> RawHandle;
+    fn Process32FirstW(all: RawHandle, process: *mut Process) -> i32;
+    fn Process32NextW(all: RawHandle, process: *mut Process) -> i32;
     fn GetExitCodeProcess(process: RawHandle, code: *mut u32) -> i32;
     fn GetProcessTimes(
         process: RawHandle,
@@ -600,6 +721,8 @@ fn group(child: &Child) -> io::Result<OwnedHandle> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+
+    use rusqlite::Connection;
 
     use super::*;
     use crate::sources::TempDir;
@@ -818,6 +941,14 @@ mod tests {
         let mut child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
         child.wait().unwrap();
         assert!(!is_running(child.id(), SystemTime::now()));
+
+        let me = std::env::current_exe().unwrap();
+        let me = me.file_name().unwrap().to_str().unwrap();
+        let time = started(std::process::id()).unwrap();
+        assert!(time <= now && now.duration_since(time).unwrap() < Duration::from_secs(3600));
+        // The same tests may run twice at the same time.
+        assert!(oldest(&me.to_uppercase()).unwrap() <= time);
+        assert_eq!(oldest("no such program"), None);
     }
 
     #[test]
@@ -884,6 +1015,94 @@ mod tests {
         let mut roots = sources::roots(root);
         roots.kimi = root.to_owned();
         ask(Agent::Kimi, &roots)
+    }
+
+    #[test]
+    fn asks_agy() {
+        let dir = TempDir::new("status-agy");
+        // An older version.
+        assert_eq!(agy(&dir.0), None);
+        let locks = dir.0.join("presence");
+        fs::create_dir(&locks).unwrap();
+        assert_eq!(agy(&dir.0), Some(HashMap::new()));
+        // The others are closed, whatever the database says about them.
+        let ids = ["idle", "works", "asks", "has a subagent", "new"];
+        for id in ids.iter().chain(&["stops", "is over"]) {
+            fs::write(locks.join(format!("{id}.lock")), "").unwrap();
+        }
+        let windows = ids.map(|id| {
+            let lock = fs::File::options()
+                .write(true)
+                .open(locks.join(format!("{id}.lock")));
+            let lock = lock.unwrap();
+            lock.lock().unwrap();
+            lock
+        });
+        let unknown = ids.map(|id| (id.to_owned(), Open::default()));
+        assert_eq!(agy(&dir.0), Some(HashMap::from(unknown)));
+
+        let db = Connection::open(dir.0.join("conversation_summaries.db")).unwrap();
+        db.execute_batch(include_str!("../tests/fixtures/agy.sql"))
+            .unwrap();
+        let expected = [
+            ("idle", open(Status::Ready, None)),
+            ("works", open(Status::Working, None)),
+            ("asks", open(Status::NeedsYou, None)),
+            ("has a subagent", open(Status::NeedsYou, None)),
+            ("new", Open::default()),
+        ];
+        let expected = expected.map(|(id, open)| (id.to_owned(), open));
+        assert_eq!(agy(&dir.0), Some(HashMap::from(expected)));
+        drop(windows);
+        assert_eq!(agy(&dir.0), Some(HashMap::new()));
+    }
+
+    #[test]
+    fn asks_opencode() {
+        let dir = TempDir::new("status-opencode");
+        let file = dir.0.join("opencode.db");
+        // This test is the program that runs.
+        let me = std::env::current_exe().unwrap();
+        let me = me.file_stem().unwrap().to_str().unwrap().to_uppercase();
+        let ask = || opencode(&file, &me);
+        assert_eq!(ask(), HashMap::new());
+        let db = Connection::open(&file).unwrap();
+        db.execute_batch(include_str!("../tests/fixtures/opencode.sql"))
+            .unwrap();
+        assert_eq!(ask(), HashMap::new());
+
+        let begin = |message: &str, session: &str, at: SystemTime| {
+            let answer = r#"{"role":"assistant","time":{"created":1}}"#;
+            let at = millis(at) as i64;
+            db.execute(
+                "INSERT INTO message VALUES (?1, ?2, ?3, ?3, ?4)",
+                (message, session, at, answer),
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE session SET time_updated = ?1 WHERE id = ?2",
+                (at, session),
+            )
+            .unwrap();
+        };
+        let now = SystemTime::now();
+        // The computer was turned off then.
+        begin("msg_1cut", "ses_1", now - Duration::from_secs(24 * 3600));
+        begin("msg_2new", "ses_2", now);
+        let works = || ("ses_2".to_owned(), open(Status::Working, None));
+        assert_eq!(ask(), HashMap::from([works()]));
+        // Both the session and its subagent are busy.
+        begin("msg_1new", "ses_1", now);
+        begin("msg_1sub", "ses_1sub", now);
+        db.execute_batch(
+            r#"INSERT INTO part VALUES ('prt_new', 'msg_1sub', 'ses_1sub', 0, 0,
+                '{"type":"tool","tool":"bash","state":{"status":"running","input":{},"time":{"start":1}}}')"#,
+        )
+        .unwrap();
+        let asks = open(Status::NeedsYou, Some("approval"));
+        assert_eq!(ask(), HashMap::from([works(), ("ses_1".to_owned(), asks)]));
+        // No such program runs.
+        assert_eq!(opencode(&file, "no such program"), HashMap::new());
     }
 
     #[test]
@@ -1214,25 +1433,25 @@ mod tests {
     #[test]
     fn sees_which_sessions_are_locked() {
         let dir = TempDir::new("status-locks");
-        assert_eq!(locked(&dir.0), [""; 0]);
-        let locks = dir.0.join("thread-writer-locks");
+        let locks = dir.0.join("locks");
+        assert_eq!(locked(&locks), [""; 0]);
         fs::create_dir(&locks).unwrap();
         for name in ["free.lock", "held.lock"] {
             fs::write(locks.join(name), "").unwrap();
         }
         // It cannot be read either, but it is not locked.
         fs::create_dir(locks.join("folder.lock")).unwrap();
-        assert_eq!(locked(&dir.0), [""; 0]);
+        assert_eq!(locked(&locks), [""; 0]);
         let held = fs::File::options()
             .write(true)
             .open(locks.join("held.lock"));
         let held = held.unwrap();
         held.lock().unwrap();
-        assert_eq!(locked(&dir.0), ["held"]);
+        assert_eq!(locked(&locks), ["held"]);
         // Nothing has got in the way of Codex.
         let free = fs::File::open(locks.join("free.lock")).unwrap();
         free.try_lock().unwrap();
         drop(held);
-        assert_eq!(locked(&dir.0), ["free"]);
+        assert_eq!(locked(&locks), ["free"]);
     }
 }

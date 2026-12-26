@@ -9,6 +9,7 @@ pub mod codex;
 pub mod copilot;
 pub mod kimi;
 pub mod memory;
+pub mod opencode;
 
 use std::env;
 use std::fs::{self, File};
@@ -19,6 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::kernels;
@@ -42,6 +44,8 @@ pub struct Roots {
     pub agy: PathBuf,
     pub kimi: PathBuf,
     pub copilot: PathBuf,
+    /// It is a database, not a folder.
+    pub opencode: PathBuf,
 }
 
 impl Roots {
@@ -52,12 +56,16 @@ impl Roots {
             Some(dir) if !dir.is_empty() => PathBuf::from(dir),
             _ => home.join(default),
         };
+        let opencode = root("XDG_DATA_HOME", ".local/share").join("opencode");
+        // It may be a whole path too.
+        let database = env::var_os("OPENCODE_DB").filter(|name| !name.is_empty());
         Some(Self {
             claude: root("CLAUDE_CONFIG_DIR", ".claude"),
             codex: root("CODEX_HOME", ".codex"),
             agy: home.join(".gemini").join("antigravity-cli"),
             kimi: root("KIMI_CODE_HOME", ".kimi-code"),
             copilot: root("COPILOT_HOME", ".copilot"),
+            opencode: opencode.join(database.unwrap_or_else(|| "opencode.db".into())),
         })
     }
 }
@@ -70,6 +78,7 @@ pub fn load(session: &Session) -> Details {
         Agent::Agy => agy::load(session),
         Agent::Kimi => kimi::load(session),
         Agent::Copilot => copilot::load(session),
+        Agent::OpenCode => opencode::load(session),
     }
 }
 
@@ -190,6 +199,31 @@ pub fn end(path: &Path, limit: u64) -> Vec<u8> {
     read().unwrap_or_default()
 }
 
+/// Opens a database of an agent for reading.
+fn database(file: &Path) -> Option<Connection> {
+    let mut changes = file.as_os_str().to_owned();
+    changes.push("-wal");
+    // Nobody has a database open if there is no log of changes next to it, and even for reading
+    // SQLite would create one and leave it there. It does not if it is told that nothing changes.
+    let is_quiet = !Path::new(&changes).exists();
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    Connection::open_with_flags(uri(file, is_quiet)?, flags).ok()
+}
+
+/// `C:\my files\a.db` → `file:///C:/my files/a.db`. <https://sqlite.org/uri.html>
+fn uri(file: &Path, is_quiet: bool) -> Option<String> {
+    let mut path = file.to_str()?.replace('%', "%25");
+    path = path.replace('?', "%3f").replace('#', "%23");
+    if cfg!(windows) {
+        path = path.replace('\\', "/");
+    }
+    let root = if path.starts_with('/') { "" } else { "/" };
+    let options = if is_quiet { "?immutable=1" } else { "" };
+    Some(format!("file://{root}{path}{options}"))
+}
+
 /// Unknown or broken lines are skipped: log formats change between versions.
 fn parse(line: &[u8]) -> Option<Value> {
     serde_json::from_slice(line).ok()
@@ -303,6 +337,7 @@ pub fn roots(home: &Path) -> Roots {
         agy: home.join(".gemini/antigravity-cli"),
         kimi: home.join(".kimi-code"),
         copilot: home.join(".copilot"),
+        opencode: home.join(".local/share/opencode/opencode.db"),
     }
 }
 
@@ -405,6 +440,30 @@ mod tests {
         assert!(first > 0);
         assert_eq!(rows.len() as u64, 20_000 - first);
         assert!(tail(&dir.0.join("missing.jsonl")).is_empty());
+    }
+
+    #[test]
+    fn opens_databases_with_any_name() {
+        let dir = TempDir::new("database");
+        for name in ["a.db", "my 50% #1 мережі.db"] {
+            let file = dir.0.join(name);
+            assert!(database(&file).is_none());
+            let db = Connection::open(&file).unwrap();
+            db.execute_batch("CREATE TABLE t (a); INSERT INTO t VALUES (7)")
+                .unwrap();
+            for journal in ["delete", "wal"] {
+                db.pragma_update(None, "journal_mode", journal).unwrap();
+                let read = database(&file).unwrap();
+                let value = read.query_row("SELECT a FROM t", [], |row| row.get(0));
+                assert_eq!(value, Ok(7));
+                assert!(read.execute_batch("DELETE FROM t").is_err());
+            }
+        }
+        if cfg!(windows) {
+            let uri = |path| uri(Path::new(path), true).unwrap();
+            assert_eq!(uri(r"C:\a\b?.db"), "file:///C:/a/b%3f.db?immutable=1");
+            assert_eq!(uri(r"\\server\a.db"), "file:////server/a.db?immutable=1");
+        }
     }
 
     #[test]

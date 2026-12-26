@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use super::{Roots, agy, at_once, claude, codex, copilot, kimi};
+use super::{Roots, agy, at_once, claude, codex, copilot, kimi, opencode};
 use crate::session::Session;
 
 /// A log that has changed within this time may be in use now, so it is checked every time.
@@ -29,7 +29,8 @@ fn stamp_all(files: &[PathBuf]) -> Stamp {
 }
 
 /// A session and its current log at that moment. If it is equal to an earlier one,
-/// nothing has happened in between.
+/// nothing has happened in between. OpenCode has no logs, so these are the times of the session
+/// and of its last message.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found {
     pub session: Session,
@@ -44,6 +45,7 @@ pub struct Memory {
     agy: Known,
     kimi: Known,
     copilot: Known,
+    opencode: Vec<Found>,
 }
 
 impl Memory {
@@ -56,6 +58,7 @@ impl Memory {
             let mut found = agy::list(&roots.agy, &mut self.agy, all);
             found.extend(kimi::list(&roots.kimi, &mut self.kimi, all));
             found.extend(copilot::list(&roots.copilot, &mut self.copilot, all));
+            found.extend(opencode::list(&roots.opencode, &mut self.opencode));
             found.extend(claude.join().expect("claude source"));
             found.extend(codex.join().expect("codex source"));
             found

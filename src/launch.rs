@@ -55,7 +55,7 @@ fn command_in(session: &Session, path: &OsStr, pathext: &str) -> Result<Command,
         Agent::Claude => command.args(["--resume", id]),
         Agent::Codex => command.args(["resume", id]),
         Agent::Agy => command.args(["--conversation", id]),
-        Agent::Kimi => command.args(["--session", id]),
+        Agent::Kimi | Agent::OpenCode => command.args(["--session", id]),
         // The value is optional, so it has to be in the same argument.
         Agent::Copilot => command.arg(format!("--resume={id}")),
     };
@@ -174,7 +174,7 @@ mod tests {
         let folder = dir.0.join("my project (1) & co");
         fs::create_dir(&folder).unwrap();
         // Each fake agent writes down how it was started.
-        for agent in ["claude", "codex", "agy", "kimi", "copilot"] {
+        for agent in ["claude", "codex", "agy", "kimi", "copilot", "opencode"] {
             let script = "@echo off\r\n(echo %*& cd& echo %COLORTERM%)> \"%~dpn0.txt\"\r\n";
             fs::write(dir.0.join(format!("{agent}.cmd")), script).unwrap();
         }
@@ -185,6 +185,7 @@ mod tests {
             (Agent::Agy, ID, format!("--conversation {ID}")),
             (Agent::Kimi, &kimi, format!("--session {kimi}")),
             (Agent::Copilot, ID, format!("--resume={ID}")),
+            (Agent::OpenCode, "ses_1aB", "--session ses_1aB".to_owned()),
         ] {
             let session = session(agent, id, folder.clone());
             let command = command_in(&session, dir.0.as_os_str(), PATHEXT).unwrap();

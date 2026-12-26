@@ -10,6 +10,7 @@ pub enum Agent {
     Agy,
     Kimi,
     Copilot,
+    OpenCode,
 }
 
 impl Agent {
@@ -20,6 +21,7 @@ impl Agent {
             Agent::Agy => "agy",
             Agent::Kimi => "kimi",
             Agent::Copilot => "copilot",
+            Agent::OpenCode => "opencode",
         }
     }
 }
@@ -54,7 +56,7 @@ pub struct Session {
     pub cwd: PathBuf,
     pub branch: Option<String>,
     pub updated: SystemTime,
-    /// Files with the history, oldest first.
+    /// Files with the history, oldest first. OpenCode has one database for all sessions.
     pub logs: Vec<Log>,
 }
 
