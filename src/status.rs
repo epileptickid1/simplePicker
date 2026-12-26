@@ -1415,6 +1415,8 @@ mod tests {
             let stream = accept(listener.as_raw_socket(), ptr::null_mut(), ptr::null_mut());
             TcpStream::from_raw_socket(stream)
         };
+        // Windows does not always tell the server that the client has left.
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
         serve(stream, like_codex);
         let open = client.join().unwrap().unwrap();
         assert_eq!(open.len(), 7);

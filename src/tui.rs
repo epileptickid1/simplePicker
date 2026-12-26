@@ -4,10 +4,12 @@ use std::array;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::fs;
 use std::io;
+use std::mem;
 use std::ops::Range;
 use std::panic;
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -394,6 +396,20 @@ enum Action {
     Open(Box<Command>),
 }
 
+/// The line in which a new chat is prepared. It takes the place of the search.
+struct NewChat {
+    /// The path of the folder.
+    typed: String,
+    /// The place in the path where you type, in bytes.
+    cursor: usize,
+    /// The installed agents and their programs.
+    agents: Vec<(Agent, PathBuf)>,
+    /// A position in `agents`.
+    agent: usize,
+    /// The message asks whether to create the folder.
+    asked: bool,
+}
+
 struct App {
     /// The folder the picker was started in.
     here: PathBuf,
@@ -429,9 +445,12 @@ struct App {
     /// It asks only because the agent has not said yet which sessions are open.
     checking: bool,
     enter_is_down: bool,
+    new_chat: Option<NewChat>,
 
     /// The Codex session that was opened last, if no other window had it.
     opened: Option<String>,
+    /// If a new chat with Codex was started last: its folder and when you left it.
+    begun: Option<(String, SystemTime)>,
     /// Such sessions after you have left them, and when it was.
     closed: HashMap<String, Instant>,
 }
@@ -460,7 +479,9 @@ impl App {
             asked: None,
             checking: false,
             enter_is_down: false,
+            new_chat: None,
             opened: None,
+            begun: None,
             closed: HashMap::new(),
         }
     }
@@ -523,7 +544,10 @@ impl App {
                     match self.items.iter_mut().find(|old| old.id() == id) {
                         Some(old) => *old = *item,
                         // Of those that are equally new it is the first.
-                        None => self.items.insert(0, *item),
+                        None => {
+                            self.see_begun(&item.session);
+                            self.items.insert(0, *item);
+                        }
                     }
                 }
                 News::Gone(id) => self.items.retain(|item| item.id() != id),
@@ -567,6 +591,29 @@ impl App {
     fn came_back(&mut self) {
         let opened = self.opened.take();
         self.closed.extend(opened.map(|id| (id, Instant::now())));
+        if let Some((_, left)) = &mut self.begun {
+            *left = SystemTime::now();
+        }
+    }
+
+    /// The ID of a new chat is known only when its log is found. If it is the one that was started
+    /// here, it is closed like any other session you have left.
+    fn see_begun(&mut self, session: &Session) {
+        let Some((folder, left)) = &self.begun else {
+            return;
+        };
+        let is_begun = session.agent == Agent::Codex
+            && session.updated <= *left
+            && comparable(&session.cwd) == *folder;
+        if is_begun {
+            self.closed.insert(session.id.clone(), Instant::now());
+            // Codex may have answered before the log was read.
+            if let Some((_, report)) = self.reports.get_mut(&Agent::Codex)
+                && report.status(&session.id) == Some(Status::Ready)
+            {
+                report.open.remove(&session.id);
+            }
+        }
     }
 
     /// Codex still reports the sessions you have just left here as ready. They are closed, unless
@@ -682,7 +729,11 @@ impl App {
 
     fn key(&mut self, key: KeyEvent) -> Action {
         if key.code == KeyCode::Enter {
-            self.enter_is_down = key.kind != KeyEventKind::Release;
+            let was_down = mem::replace(&mut self.enter_is_down, key.kind != KeyEventKind::Release);
+            // A held key opens the line, but starts nothing and creates no folder.
+            if was_down && self.new_chat.is_some() {
+                return Action::Stay;
+            }
         }
         if key.kind == KeyEventKind::Release {
             return Action::Stay;
@@ -696,8 +747,30 @@ impl App {
         };
         let asked = self.asked.take();
         let had_message = self.message.take().is_some();
+        if shortcut == Some('c') {
+            return Action::Quit;
+        }
+        if let Some(chat) = &mut self.new_chat {
+            let asked = mem::take(&mut chat.asked);
+            match key.code {
+                KeyCode::Enter => return self.start(asked),
+                KeyCode::Esc if had_message => {}
+                KeyCode::Esc => self.new_chat = None,
+                KeyCode::Up => {
+                    chat.agent = (chat.agent + chat.agents.len() - 1) % chat.agents.len()
+                }
+                KeyCode::Down => chat.agent = (chat.agent + 1) % chat.agents.len(),
+                KeyCode::Char(_) if ctrl != alt => {}
+                code => chat.edit(code, ctrl),
+            }
+            return Action::Stay;
+        }
+        // After Copilot has set up Windows Terminal, Shift+Enter arrives as Alt+Enter.
+        let is_new = key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
         match (key.code, shortcut) {
-            (_, Some('c')) => return Action::Quit,
+            (KeyCode::Enter, _) if is_new => self.prepare(installed()),
             (KeyCode::Enter, _) => return self.open(asked),
             (KeyCode::Up, _) | (_, Some('p')) => self.select(self.selected.saturating_sub(1)),
             (KeyCode::Down, _) | (_, Some('n')) => self.select(self.selected + 1),
@@ -767,6 +840,7 @@ impl App {
         let is_closed =
             self.heard(id.0) && self.status(&self.items[i].session) == Some(Status::Inactive);
         self.opened = (id.0 == Agent::Codex && is_closed).then_some(id.1);
+        self.begun = None;
         let item = &mut self.items[i];
         if item.prompts.is_none() {
             // The quick list may not know the last folder of the session.
@@ -780,6 +854,51 @@ impl App {
                 Action::Stay
             }
         }
+    }
+
+    /// Opens the line for a new chat: at first in the folder and with the agent of the selected
+    /// session.
+    fn prepare(&mut self, agents: Vec<(Agent, PathBuf)>) {
+        if agents.is_empty() {
+            self.message = Some("no agent found in PATH".to_owned());
+            return;
+        }
+        let session = self.current().map(|item| &item.session);
+        let folder = session.map(|session| session.cwd.as_path());
+        let folder = folder.filter(|folder| !folder.as_os_str().is_empty());
+        let agent = session.map(|session| session.agent).or(AGENTS[self.agent]);
+        let typed = short(folder.unwrap_or(&self.here));
+        self.new_chat = Some(NewChat {
+            cursor: typed.len(),
+            typed,
+            agent: agents
+                .iter()
+                .position(|(a, _)| Some(*a) == agent)
+                .unwrap_or(0),
+            agents,
+            asked: false,
+        });
+    }
+
+    /// Starts the new chat. Whether to create its folder is `asked` first.
+    fn start(&mut self, asked: bool) -> Action {
+        let Some(chat) = &mut self.new_chat else {
+            return Action::Stay;
+        };
+        let folder = match chat.folder(&self.here, asked) {
+            Ok(folder) => folder,
+            Err(message) => {
+                self.message = Some(message);
+                return Action::Stay;
+            }
+        };
+        let (agent, program) = &chat.agents[chat.agent];
+        let command = launch::new_chat(program, &folder);
+        let is_codex = *agent == Agent::Codex;
+        self.opened = None;
+        self.begun = is_codex.then(|| (comparable(&folder), SystemTime::now()));
+        self.new_chat = None;
+        Action::Open(Box::new(command))
     }
 
     /// What to ask before a session is opened, if anything.
@@ -848,7 +967,11 @@ impl App {
                 put(buf, x, y, 1, Line::styled("│", FRAME));
             }
         }
-        put(buf, 1, 3, left, self.search_line(left.into()));
+        let line = match &self.new_chat {
+            Some(chat) => chat.line(left.into()),
+            None => self.search_line(left.into()),
+        };
+        put(buf, 1, 3, left, line);
 
         self.scroll(rows.into());
         for (y, row) in (5..5 + rows).zip(self.rows.iter().skip(self.top)) {
@@ -1087,6 +1210,14 @@ impl App {
             }
             Line::from(line)
         };
+        if self.new_chat.is_some() {
+            return vec![keys(&[
+                ("Enter", "start"),
+                ("↑↓", "agent"),
+                ("^Backspace", "parent folder"),
+                ("Esc", "cancel"),
+            ])];
+        }
         let esc = if self.query.is_empty() {
             "quit"
         } else {
@@ -1105,9 +1236,96 @@ impl App {
                 ("Shift+Tab", "agent"),
                 ("Esc", esc),
             ]),
-            keys(&[("←→", "status"), ("^G", group)]),
+            keys(&[("Shift+Enter", "new chat"), ("←→", "status"), ("^G", group)]),
         ]
     }
+}
+
+impl NewChat {
+    /// A key that changes the path or moves the cursor in it.
+    fn edit(&mut self, code: KeyCode, ctrl: bool) {
+        let (before, after) = self.typed.split_at(self.cursor);
+        let previous = self.cursor - before.chars().next_back().map_or(0, char::len_utf8);
+        let next = self.cursor + after.chars().next().map_or(0, char::len_utf8);
+        match code {
+            KeyCode::Left => self.cursor = previous,
+            KeyCode::Right => self.cursor = next,
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.typed.len(),
+            KeyCode::Delete => drop(self.typed.drain(self.cursor..next)),
+            KeyCode::Backspace => {
+                let start = if ctrl { last_name(before) } else { previous };
+                self.typed.drain(start..self.cursor);
+                self.cursor = start;
+            }
+            KeyCode::Char(c) => {
+                self.typed.insert(self.cursor, c);
+                self.cursor += c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+
+    /// The folder to start in. If there is none, it is created when you have been `asked`.
+    /// An error is a message or a question for you.
+    fn folder(&mut self, here: &Path, asked: bool) -> Result<PathBuf, String> {
+        let folder = full(here, &self.typed)?;
+        // Now you see what is meant.
+        self.typed = short(&folder);
+        self.cursor = self.typed.len();
+        if folder.is_dir() {
+            return Ok(folder);
+        }
+        if folder.exists() {
+            return Err("this is not a folder".to_owned());
+        }
+        if !asked {
+            self.asked = true;
+            let question = "This folder does not exist.\n\
+                Enter: create it and start the chat   Esc: cancel";
+            return Err(question.to_owned());
+        }
+        match fs::create_dir_all(&folder) {
+            Ok(()) => Ok(folder),
+            Err(e) => Err(format!("cannot create the folder: {e}")),
+        }
+    }
+
+    fn line(&self, width: usize) -> Line<'static> {
+        let (agent, _) = self.agents[self.agent];
+        let name = " new chat › ";
+        // The arrows and the spaces around the agent, and the cursor.
+        let room = width.saturating_sub(text_width(name) + agent.name().len() + 7);
+        // A long path is cut on both sides of the cursor, but more of it is before.
+        let (before, after) = self.typed.split_at(self.cursor);
+        let before = fit_end(before, room - text_width(after).min(room / 2));
+        let after = fit(after, room.saturating_sub(text_width(&before)));
+        let mut line = Line::from(vec![Span::styled(name, GREEN), before.bold()]);
+        let mut rest = after.chars();
+        match rest.next() {
+            Some(c) => line.extend([
+                c.to_string().bold().reversed(),
+                rest.as_str().to_owned().bold(),
+            ]),
+            None => line.push_span(Span::styled("█", DIM)),
+        }
+        if self.typed.is_empty() {
+            line.push_span(Span::styled(" path of a folder", DIM));
+        }
+        let gap = width.saturating_sub(line.width() + agent.name().len() + 5);
+        line.push_span(Span::styled(" ".repeat(gap) + "‹ ", DIM));
+        line.push_span(Span::styled(agent.name(), agent_color(agent)));
+        line.push_span(Span::styled(" › ", DIM));
+        line
+    }
+}
+
+/// The agents a new chat can be started with.
+fn installed() -> Vec<(Agent, PathBuf)> {
+    let agents = AGENTS.into_iter().flatten();
+    agents
+        .filter_map(|agent| Some((agent, launch::program(agent)?)))
+        .collect()
 }
 
 /// Draws one line, whatever does not fit is cut.
@@ -1204,6 +1422,29 @@ fn short(path: &Path) -> String {
         Some(path.display().to_string())
     });
     in_home.unwrap_or_else(|| path.display().to_string())
+}
+
+/// The folder that is meant by what is typed. A path that is not full starts in `here`.
+fn full(here: &Path, typed: &str) -> Result<PathBuf, String> {
+    // Explorer copies a path with quotes.
+    let typed = typed.trim().trim_matches('"');
+    if typed.is_empty() {
+        return Err("type the path of a folder".to_owned());
+    }
+    let path = match (Path::new(typed).strip_prefix("~"), env::home_dir()) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => here.join(typed),
+    };
+    let path = path::absolute(path).map_err(|e| format!("wrong path: {e}"))?;
+    // Without a slash at the end.
+    Ok(path.components().collect())
+}
+
+/// Where the last name of a path starts.
+fn last_name(path: &str) -> usize {
+    let slashes = ['\\', '/'];
+    let slash = path.trim_end_matches(slashes).rfind(slashes);
+    slash.map_or(0, |slash| slash + 1)
 }
 
 fn age(time: SystemTime) -> String {
@@ -1366,7 +1607,14 @@ mod tests {
     }
 
     fn press(app: &mut App, code: KeyCode) -> Action {
-        app.key(KeyEvent::new(code, KeyModifiers::NONE))
+        press_with(app, code, KeyModifiers::NONE)
+    }
+
+    fn press_with(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Action {
+        let action = app.key(KeyEvent::new(code, modifiers));
+        let release = KeyEventKind::Release;
+        app.key(KeyEvent::new_with_kind(code, modifiers, release));
+        action
     }
 
     fn ctrl(app: &mut App, c: char) -> Action {
@@ -1418,7 +1666,7 @@ mod tests {
 │  ○ claude   Симплекс-метод, звіт                        5d │                                     │
 └────────────────────────────────────────────────────────────┴─────────────────────────────────────┘
  ↑↓ move  Enter resume  Tab scope  Shift+Tab agent  Esc quit
- ←→ status  ^G group: project";
+ Shift+Enter new chat  ←→ status  ^G group: project";
         assert_eq!(
             screen(&mut mock_up(), 100, 21),
             wide.trim_start_matches('\n')
@@ -1440,7 +1688,7 @@ mod tests {
 │    agy      TUI layout: две панели        simplePicker  1d │
 └────────────────────────────────────────────────────────────┘
  ↑↓ move  Enter resume  Tab scope  Shift+Tab agent  Esc quit
- ←→ status  ^G group: none";
+ Shift+Enter new chat  ←→ status  ^G group: none";
         assert_eq!(screen(&mut app, 62, 13), narrow.trim_start_matches('\n'));
     }
 
@@ -1988,6 +2236,293 @@ mod tests {
         assert_eq!(message, Some(r"folder not found: C:\dev\<moved>"));
     }
 
+    /// Agents that seem to be installed.
+    fn agents(agents: &[Agent]) -> Vec<(Agent, PathBuf)> {
+        let program = |agent: &Agent| (*agent, PathBuf::from(format!("{}.exe", agent.name())));
+        agents.iter().map(program).collect()
+    }
+
+    /// The folder and the agent in the line of the new chat.
+    fn prepared(app: &App) -> (&str, Agent) {
+        let chat = app.new_chat.as_ref().unwrap();
+        (&chat.typed, chat.agents[chat.agent].0)
+    }
+
+    #[test]
+    fn prepares_a_new_chat() {
+        let mut app = mock_up();
+        write(&mut app, "shop");
+        press(&mut app, KeyCode::Down);
+        app.prepare(agents(&[Agent::Claude, Agent::Codex, Agent::Kimi]));
+        // Where and with whom the selected session goes on.
+        let expected = r"
+ simplePicker  C:\dev\simplePicker  all projects · agent: all
+  All 2   Needs 1   Working 0   Ready 0   Inactive 1
+┌────────────────────────────────────────────────────────────┐
+│ new chat › C:\dev\shop-api█                      ‹ codex › │
+├────────────────────────────────────────────────────────────┤
+│ shop-api ───────────────────────────────────────────────── │
+│  ● claude   Fix auth middleware                        35m │
+│▎ ○ codex    Миграция таблицы orders                     1d │
+└────────────────────────────────────────────────────────────┘
+ Enter start  ↑↓ agent  ^Backspace parent folder  Esc cancel";
+        let text = screen(&mut app, 62, 11);
+        assert_eq!(text.trim_end(), expected.trim_start_matches('\n'));
+        let buf = draw(&mut app, 62, 11);
+        assert_eq!(cell(&buf, "codex ›").fg, agent_color(Agent::Codex));
+
+        for (key, agent) in [
+            (KeyCode::Down, Agent::Kimi),
+            (KeyCode::Down, Agent::Claude),
+            (KeyCode::Up, Agent::Kimi),
+        ] {
+            press(&mut app, key);
+            assert_eq!(prepared(&app), (r"C:\dev\shop-api", agent));
+        }
+        // What is typed goes into the path.
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(prepared(&app).0, r"C:\dev\shop-ap");
+        press_with(&mut app, KeyCode::Backspace, KeyModifiers::CONTROL);
+        write(&mut app, "нова");
+        ctrl(&mut app, 'g');
+        assert_eq!(prepared(&app).0, r"C:\dev\нова");
+        for _ in 0..3 {
+            press_with(&mut app, KeyCode::Backspace, KeyModifiers::CONTROL);
+        }
+        assert_eq!(prepared(&app).0, "");
+        assert!(screen(&mut app, 62, 11).contains("│ new chat › █ path of a folder "));
+        assert!(matches!(press(&mut app, KeyCode::Enter), Action::Stay));
+        assert!(screen(&mut app, 62, 11).contains("\n type the path of a folder"));
+
+        // The message goes first, then the line. The list is as it was.
+        press(&mut app, KeyCode::Esc);
+        assert!(app.message.is_none() && app.new_chat.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.new_chat.is_none());
+        assert_eq!((app.query.as_str(), app.selected), ("shop", 1));
+        app.prepare(agents(&[Agent::Claude]));
+        assert!(matches!(ctrl(&mut app, 'c'), Action::Quit));
+    }
+
+    #[test]
+    fn edits_the_path_at_the_cursor() {
+        let mut app = app(Vec::new());
+        app.prepare(agents(&[Agent::Claude]));
+        let none = KeyModifiers::NONE;
+        for (key, modifiers, times, expected) in [
+            (KeyCode::Home, none, 1, r"|C:\dev\simplePicker"),
+            (KeyCode::Left, none, 1, r"|C:\dev\simplePicker"),
+            (KeyCode::Backspace, none, 1, r"|C:\dev\simplePicker"),
+            (KeyCode::Right, none, 6, r"C:\dev|\simplePicker"),
+            (KeyCode::Char('ї'), none, 2, r"C:\devїї|\simplePicker"),
+            (KeyCode::Left, none, 1, r"C:\devї|ї\simplePicker"),
+            (KeyCode::Delete, none, 1, r"C:\devї|\simplePicker"),
+            (KeyCode::Backspace, none, 1, r"C:\dev|\simplePicker"),
+            (
+                KeyCode::Backspace,
+                KeyModifiers::CONTROL,
+                1,
+                r"C:\|\simplePicker",
+            ),
+            (KeyCode::End, none, 1, r"C:\\simplePicker|"),
+            (KeyCode::Right, none, 1, r"C:\\simplePicker|"),
+            (KeyCode::Delete, none, 1, r"C:\\simplePicker|"),
+        ] {
+            for _ in 0..times {
+                press_with(&mut app, key, modifiers);
+            }
+            let chat = app.new_chat.as_ref().unwrap();
+            let (before, after) = chat.typed.split_at(chat.cursor);
+            assert_eq!(format!("{before}|{after}"), expected);
+        }
+
+        // The cursor is always visible, whatever the length of the path.
+        for name in ["folder", "довга назва", "漢字"] {
+            let chat = app.new_chat.as_mut().unwrap();
+            (chat.typed, chat.cursor) = (format!(r"C:\{name}").repeat(20), 0);
+            loop {
+                let chat = app.new_chat.as_ref().unwrap();
+                let (cursor, end) = (chat.cursor, chat.typed.len());
+                let under = chat.typed[cursor..].chars().next().unwrap_or('█');
+                let line = chat.line(60);
+                assert_eq!(line.width(), 60);
+                let reversed = |span: &&Span| span.style.add_modifier.contains(Modifier::REVERSED);
+                let seen = line
+                    .spans
+                    .iter()
+                    .find(reversed)
+                    .map_or("█", |span| &span.content);
+                assert_eq!(seen, under.to_string());
+                if cursor == end {
+                    break;
+                }
+                press(&mut app, KeyCode::Right);
+            }
+        }
+    }
+
+    #[test]
+    fn prepares_a_new_chat_without_a_model() {
+        let both = [Agent::Codex, Agent::Agy];
+        // There is no session, then one without a folder and with an agent that is gone.
+        let mut app = app(Vec::new());
+        app.prepare(agents(&both));
+        assert_eq!(prepared(&app), (HERE, Agent::Codex));
+        app.items = vec![item(Agent::Kimi, "", 1, "one", &[])];
+        app.refresh();
+        app.prepare(agents(&both));
+        assert_eq!(prepared(&app), (HERE, Agent::Codex));
+
+        app.new_chat = None;
+        app.prepare(Vec::new());
+        assert!(app.new_chat.is_none());
+        assert_eq!(app.message.as_deref(), Some("no agent found in PATH"));
+    }
+
+    #[test]
+    fn shift_enter_prepares_a_new_chat() {
+        let mut app = app(vec![item(Agent::Claude, GONE, 1, "one", &[])]);
+        // It depends on the computer whether there are agents.
+        let is_prepared = |app: &mut App| {
+            let message = app.message.take();
+            app.new_chat.take().is_some() || message.as_deref() == Some("no agent found in PATH")
+        };
+        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
+            let action = press_with(&mut app, KeyCode::Enter, modifiers);
+            assert!(matches!(action, Action::Stay));
+            assert!(is_prepared(&mut app));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(app.new_chat.is_none());
+        assert_eq!(app.message.as_deref(), Some(OPENED));
+    }
+
+    #[test]
+    fn starts_a_new_chat() {
+        let dir = TempDir::new("tui-new-chat");
+        let mut app = app(Vec::new());
+        app.here = dir.0.clone();
+        let mut start = |typed: &str, keys: &[KeyCode]| {
+            app.prepare(agents(&[Agent::Claude, Agent::Codex]));
+            press_with(&mut app, KeyCode::Home, KeyModifiers::NONE);
+            while !prepared(&app).0.is_empty() {
+                press(&mut app, KeyCode::Delete);
+            }
+            write(&mut app, typed);
+            press(&mut app, KeyCode::Down);
+            let mut last = Action::Stay;
+            for key in keys {
+                last = press(&mut app, *key);
+            }
+            let folder = match last {
+                Action::Open(command) => {
+                    assert!(app.new_chat.is_none());
+                    assert_eq!(command.get_program(), "codex.exe");
+                    assert_eq!(command.get_args().count(), 0);
+                    Some(command.get_current_dir().unwrap().to_owned())
+                }
+                _ => None,
+            };
+            (folder, app.message.take())
+        };
+        let enter = KeyCode::Enter;
+        assert_eq!(start(".", &[enter]), (Some(dir.0.clone()), None));
+
+        // A folder that does not exist is created, but not at once.
+        let new = dir.0.join("new").join("project");
+        let question = "This folder does not exist.\n\
+            Enter: create it and start the chat   Esc: cancel";
+        let asked = (None, Some(question.to_owned()));
+        assert_eq!(start("new/project", &[enter]), asked);
+        for other in [KeyCode::Esc, KeyCode::Left] {
+            assert_eq!(start("new/project", &[enter, other, enter]), asked);
+        }
+        assert!(!dir.0.join("new").exists());
+        assert_eq!(
+            start("new/project", &[enter, enter]),
+            (Some(new.clone()), None)
+        );
+        assert!(new.is_dir());
+        let quoted = format!("\"{}\\\" ", new.display());
+        assert_eq!(start(&quoted, &[enter]), (Some(new), None));
+
+        fs::write(dir.0.join("file"), "").unwrap();
+        let error = Some("this is not a folder".to_owned());
+        assert_eq!(start("file", &[enter]), (None, error));
+        let (folder, error) = start("file/in it", &[enter, enter]);
+        let error = error.unwrap();
+        assert!(folder.is_none() && error.starts_with("cannot create the folder: "));
+    }
+
+    #[test]
+    fn a_held_key_starts_nothing() {
+        let dir = TempDir::new("tui-held");
+        let mut app = app(vec![item(
+            Agent::Claude,
+            dir.0.to_str().unwrap(),
+            1,
+            "one",
+            &[],
+        )]);
+        let key = |kind| KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::SHIFT, kind);
+        app.key(key(KeyEventKind::Press));
+        app.prepare(agents(&[Agent::Claude]));
+        for _ in 0..3 {
+            assert!(matches!(app.key(key(KeyEventKind::Press)), Action::Stay));
+        }
+        assert!(app.new_chat.is_some());
+        app.key(key(KeyEventKind::Release));
+        // Shift may still be down at the second Enter.
+        assert!(matches!(app.key(key(KeyEventKind::Press)), Action::Open(_)));
+    }
+
+    #[test]
+    fn a_new_codex_chat_closed_here_is_not_ready() {
+        let dir = TempDir::new("tui-new-codex");
+        let folder = dir.0.to_str().unwrap();
+        let ready = [
+            ("new-0", Some(Status::Ready)),
+            ("old-9", Some(Status::Ready)),
+        ];
+        let new = |folder: &str, updated| {
+            let mut new = item(Agent::Codex, folder, 0, "new", &["message"]);
+            new.session.updated = updated;
+            News::Read(Box::new(new))
+        };
+        // You have chatted and left. It does not matter whether Codex or the log is faster.
+        let left = |agent, codex_is_first: bool, news: News| {
+            let mut app = app(vec![item(Agent::Codex, folder, 9, "old", &[])]);
+            app.prepare(agents(&[agent]));
+            assert!(matches!(press(&mut app, KeyCode::Enter), Action::Open(_)));
+            app.came_back();
+            app.round += 1;
+            if codex_is_first {
+                tell(&mut app, Agent::Codex, &ready);
+            }
+            hear(&mut app, news);
+            for _ in 0..2 {
+                if !codex_is_first {
+                    tell(&mut app, Agent::Codex, &ready);
+                }
+                let [all, .., ready, inactive] = app.counts;
+                assert_eq!((all, ready + inactive), (2, 2));
+            }
+            tell(&mut app, Agent::Codex, &ready);
+            app.counts[3]
+        };
+        let before = SystemTime::now() - Duration::from_secs(5);
+        let after = SystemTime::now() + Duration::from_secs(60);
+        for codex_is_first in [true, false] {
+            // The old one is open in another window.
+            let count = |agent, news| left(agent, codex_is_first, news);
+            assert_eq!(count(Agent::Codex, new(folder, before)), 1);
+            // These have been started in other windows.
+            assert_eq!(count(Agent::Codex, new(HERE, before)), 2);
+            assert_eq!(count(Agent::Codex, new(folder, after)), 2);
+            assert_eq!(count(Agent::Claude, new(folder, before)), 2);
+        }
+    }
+
     #[test]
     fn esc_undoes_one_thing_at_a_time() {
         let mut app = mock_up();
@@ -2297,6 +2832,13 @@ mod tests {
                 }
             }
         }
+        app.prepare(agents(&[Agent::OpenCode]));
+        for width in widths {
+            for height in 0..9 {
+                draw(&mut app, width, height);
+            }
+        }
+        press(&mut app, KeyCode::Esc);
         // The ages stay in one column whatever the titles are made of.
         app.query.clear();
         app.filter();
@@ -2361,6 +2903,34 @@ mod tests {
         assert_eq!(short(&home), "~");
         assert_eq!(short(&home.join("dev").join("x")), r"~\dev\x");
         assert_eq!(short(Path::new(r"C:\dev")), r"C:\dev");
+    }
+
+    #[test]
+    fn understands_typed_paths() {
+        let home = env::home_dir().unwrap();
+        let full = |typed| full(Path::new(HERE), typed);
+        for (typed, meant) in [
+            (r"D:\", PathBuf::from(r"D:\")),
+            (r"c:/dev//x/", PathBuf::from(r"c:\dev\x")),
+            (r"\dev", PathBuf::from(r"C:\dev")),
+            ("sub", Path::new(HERE).join("sub")),
+            (r"..\game", PathBuf::from(r"C:\dev\game")),
+            (r#" "C:\my project" "#, PathBuf::from(r"C:\my project")),
+            ("~", home.clone()),
+            ("~/dev", home.join("dev")),
+            ("~dev", Path::new(HERE).join("~dev")),
+        ] {
+            assert_eq!(full(typed), Ok(meant), "{typed}");
+        }
+        for typed in ["", "  ", "\"\""] {
+            assert!(full(typed).is_err());
+        }
+
+        let mut path = r"C:\dev/my project\x\";
+        for left in [r"C:\dev/my project\", "C:\\dev/", "C:\\", "", ""] {
+            path = &path[..last_name(path)];
+            assert_eq!(path, left);
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ A terminal picker for the sessions of Claude Code, Codex, agy, Kimi Code, GitHub
 - Searches titles, projects and your own messages, even if you typed in the wrong keyboard layout.
 - Shows which sessions are working, ready or waiting for you. Kimi Code and OpenCode tell it only while they are busy.
 - Keeps the list up to date by itself while chats go on in other windows.
+- Starts a new chat with any installed agent in any folder.
 - Only reads the data of the agents and never changes their settings.
 
 ## Install
@@ -24,6 +25,7 @@ Close simplePicker before updating it this way. Then run `sPick` in any folder.
 | type | search |
 | `↑` `↓`, `Ctrl+P` `Ctrl+N`, `PgUp` `PgDn` | move |
 | `Enter` | resume the session |
+| `Shift+Enter` | new chat: type a folder, choose the agent with `↑` `↓`, `Ctrl+Backspace` goes to the parent folder |
 | `←` `→` | filter by status |
 | `Tab` | all projects or only the current folder |
 | `Shift+Tab` | filter by agent |

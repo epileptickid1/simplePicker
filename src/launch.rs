@@ -1,4 +1,4 @@
-//! Opens a session in its agent.
+//! Opens a session in its agent or starts a new chat.
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -17,6 +17,15 @@ const PROGRAMS: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
 pub fn command(session: &Session) -> Result<Command, String> {
     let (path, pathext) = search_path();
     command_in(session, &path, &pathext)
+}
+
+/// The command that starts a new chat in a folder.
+pub fn new_chat(program: &Path, folder: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.current_dir(folder);
+    // Windows Terminal shows all colors, but does not say so.
+    command.env("COLORTERM", "truecolor");
+    command
 }
 
 /// The file of an agent, if it is installed.
@@ -49,8 +58,7 @@ fn command_in(session: &Session, path: &OsStr, pathext: &str) -> Result<Command,
     }
     let program = find(agent, path, pathext).ok_or_else(|| format!("{agent} not found in PATH"))?;
 
-    let mut command = Command::new(program);
-    command.current_dir(&session.cwd);
+    let mut command = new_chat(&program, &session.cwd);
     match session.agent {
         Agent::Claude => command.args(["--resume", id]),
         Agent::Codex => command.args(["resume", id]),
@@ -59,8 +67,6 @@ fn command_in(session: &Session, path: &OsStr, pathext: &str) -> Result<Command,
         // The value is optional, so it has to be in the same argument.
         Agent::Copilot => command.arg(format!("--resume={id}")),
     };
-    // Windows Terminal shows all colors, but does not say so.
-    command.env("COLORTERM", "truecolor");
     Ok(command)
 }
 
@@ -196,6 +202,13 @@ mod tests {
             let seen: Vec<_> = seen.lines().map(str::trim_end).collect();
             assert_eq!(seen, [args.as_str(), folder.to_str().unwrap(), "truecolor"]);
         }
+        // A new chat has no arguments, `echo` says so.
+        let command = new_chat(&dir.0.join("codex.cmd"), &folder);
+        assert_eq!(run(command), Ok(()));
+        let seen = fs::read_to_string(dir.0.join("codex.txt")).unwrap();
+        let seen: Vec<_> = seen.lines().map(str::trim_end).collect();
+        assert_eq!(seen[1..], [folder.to_str().unwrap(), "truecolor"]);
+        assert!(!seen[0].contains("resume"), "{}", seen[0]);
     }
 
     #[test]
