@@ -87,6 +87,20 @@ pub fn load(session: &Session) -> Details {
     }
 }
 
+/// Everything that agy keeps about a conversation in files of its own.
+pub fn files(root: &Path, id: &str) -> Vec<PathBuf> {
+    let conversations = root.join("conversations");
+    let mut files = ["db", "db-wal", "db-shm"]
+        .map(|kind| conversations.join(format!("{id}.{kind}")))
+        .to_vec();
+    files.extend([
+        root.join("brain").join(id),
+        root.join("annotations").join(format!("{id}.pbtxt")),
+        root.join("presence").join(format!("{id}.lock")),
+    ]);
+    files
+}
+
 /// Your message from a log line, if it is one.
 fn prompt(line: &[u8]) -> Option<String> {
     if !super::contains(line, r#""USER_INPUT""#) {

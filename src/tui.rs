@@ -29,11 +29,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
 use crate::bell::Bell;
-use crate::session::{Agent, Session, Status};
+use crate::session::{Agent, Log, Session, Status};
 use crate::sources::memory::{Found, Memory};
 use crate::sources::{self, Roots};
-use crate::status::{self, Report};
-use crate::{launch, search};
+use crate::status::{self, Open, Report};
+use crate::theme::{self, Theme};
+use crate::{launch, search, trash};
 
 const TABS: [(&str, Option<Status>); 5] = [
     ("All", None),
@@ -76,45 +77,6 @@ const QUIET: Duration = Duration::from_millis(300);
 /// But it does not wait longer than this.
 const QUIET_AT_MOST: Duration = Duration::from_secs(1);
 
-const DIM: Color = Color::Rgb(0x6f, 0x74, 0x7a);
-const FRAME: Color = Color::Rgb(0x4a, 0x4f, 0x55);
-const YELLOW: Color = Color::Rgb(0xf2, 0xc9, 0x4c);
-const GREEN: Color = Color::Rgb(0x4c, 0xcd, 0x6a);
-const BLUE: Color = Color::Rgb(0x4d, 0x9d, 0xff);
-const GRAY: Color = Color::Rgb(0x5c, 0x61, 0x67);
-const WHITE: Color = Color::Rgb(0xff, 0xff, 0xff);
-const SELECTED: Style = Style::new().fg(WHITE).bg(Color::Rgb(0x2b, 0x31, 0x37));
-const MATCH: Style = Style::new().fg(WHITE).bg(Color::Rgb(0x6b, 0x5a, 0x24));
-
-fn agent_color(agent: Agent) -> Color {
-    match agent {
-        Agent::Claude => Color::Rgb(0xe5, 0x9a, 0x76),
-        Agent::Codex => Color::Rgb(0x7f, 0xb4, 0xe8),
-        Agent::Agy => Color::Rgb(0xc3, 0xa0, 0xe8),
-        Agent::Kimi => Color::Rgb(0xe8, 0x92, 0xb4),
-        Agent::Copilot => Color::Rgb(0x6f, 0xc9, 0xc0),
-        Agent::OpenCode => Color::Rgb(0xb4, 0xc4, 0x72),
-    }
-}
-
-/// The circle before a session. Without a known status there is none.
-fn circle(status: Option<Status>) -> Span<'static> {
-    match status {
-        None => Span::raw(" "),
-        Some(Status::Inactive) => Span::styled("○", GRAY),
-        Some(status) => Span::styled("●", status_color(status)),
-    }
-}
-
-fn status_color(status: Status) -> Color {
-    match status {
-        Status::NeedsYou => YELLOW,
-        Status::Working => GREEN,
-        Status::Ready => BLUE,
-        Status::Inactive => GRAY,
-    }
-}
-
 /// Shows the picker and runs the chosen sessions until you leave it.
 /// The terminal is back to normal afterwards.
 pub fn run(roots: Roots) -> io::Result<()> {
@@ -141,7 +103,11 @@ pub fn run(roots: Roots) -> io::Result<()> {
                 failed(News::Failed(info.to_string()));
             }
         }));
-        let mut app = App::new(here);
+        let mut app = App::new(here, roots.clone());
+        app.theme_file = theme::file();
+        if let Some(file) = &app.theme_file {
+            app.theme = theme::load(file);
+        }
         let memory = Arc::default();
         loop {
             app.reading = true;
@@ -394,6 +360,15 @@ enum Action {
     Stay,
     Quit,
     Open(Box<Command>),
+    /// The files of a session, see `sources::files`.
+    Delete(Id, Vec<PathBuf>),
+}
+
+/// What you want to do with a session.
+#[derive(Clone, Copy)]
+enum Wish {
+    Open,
+    Delete,
 }
 
 /// The line in which a new chat is prepared. It takes the place of the search.
@@ -413,6 +388,10 @@ struct NewChat {
 struct App {
     /// The folder the picker was started in.
     here: PathBuf,
+    roots: Roots,
+    theme: &'static Theme,
+    /// Where the name of the theme is kept.
+    theme_file: Option<PathBuf>,
     items: Vec<Item>,
     /// The sessions are still being read.
     reading: bool,
@@ -440,12 +419,14 @@ struct App {
     /// The first visible row.
     top: usize,
     message: Option<String>,
-    /// The message asks whether to open this session.
-    asked: Option<Id>,
+    /// The message asks whether to do this.
+    asked: Option<(Wish, Id)>,
     /// It asks only because the agent has not said yet which sessions are open.
     checking: bool,
     enter_is_down: bool,
     new_chat: Option<NewChat>,
+    /// When a session was deleted last.
+    deleted: Option<Instant>,
 
     /// The Codex session that was opened last, if no other window had it.
     opened: Option<String>,
@@ -456,9 +437,12 @@ struct App {
 }
 
 impl App {
-    fn new(here: PathBuf) -> Self {
+    fn new(here: PathBuf, roots: Roots) -> Self {
         Self {
             here,
+            roots,
+            theme: &theme::THEMES[0],
+            theme_file: None,
             items: Vec::new(),
             reading: true,
             round: 0,
@@ -480,6 +464,7 @@ impl App {
             checking: false,
             enter_is_down: false,
             new_chat: None,
+            deleted: None,
             opened: None,
             begun: None,
             closed: HashMap::new(),
@@ -514,6 +499,9 @@ impl App {
                 Action::Stay => {}
                 Action::Quit => return Ok(None),
                 Action::Open(command) => return Ok(Some(*command)),
+                Action::Delete(id, files) => {
+                    self.forget(&id, files.len(), trash::recycle(&files));
+                }
             }
         }
     }
@@ -589,6 +577,8 @@ impl App {
 
     /// The agent has ended and the picker is back.
     fn came_back(&mut self) {
+        // The agent had the keyboard when the key was let go of.
+        self.enter_is_down = false;
         let opened = self.opened.take();
         self.closed.extend(opened.map(|id| (id, Instant::now())));
         if let Some((_, left)) = &mut self.begun {
@@ -730,8 +720,9 @@ impl App {
     fn key(&mut self, key: KeyEvent) -> Action {
         if key.code == KeyCode::Enter {
             let was_down = mem::replace(&mut self.enter_is_down, key.kind != KeyEventKind::Release);
-            // A held key opens the line, but starts nothing and creates no folder.
-            if was_down && self.new_chat.is_some() {
+            // A held key is one Enter: it does not answer the question that it has caused. And
+            // the second of two quick ones does not open the session next to a deleted one.
+            if was_down || self.deleted.is_some_and(|at| at.elapsed() < QUIET) {
                 return Action::Stay;
             }
         }
@@ -771,7 +762,14 @@ impl App {
             .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
         match (key.code, shortcut) {
             (KeyCode::Enter, _) if is_new => self.prepare(installed()),
-            (KeyCode::Enter, _) => return self.open(asked),
+            (KeyCode::Enter, _) => {
+                return match asked {
+                    Some((Wish::Delete, id)) => self.delete(Some(&id)),
+                    Some((Wish::Open, id)) => self.open(Some(id)),
+                    None => self.open(None),
+                };
+            }
+            (KeyCode::Delete, _) => return self.delete(None),
             (KeyCode::Up, _) | (_, Some('p')) => self.select(self.selected.saturating_sub(1)),
             (KeyCode::Down, _) | (_, Some('n')) => self.select(self.selected + 1),
             (KeyCode::PageUp, _) => self.select(self.selected.saturating_sub(PAGE)),
@@ -802,6 +800,14 @@ impl App {
             (_, Some('g')) => {
                 self.grouped = !self.grouped;
                 self.filter();
+            }
+            (_, Some('t')) => {
+                self.theme = self.theme.next();
+                if let Some(file) = &self.theme_file
+                    && let Err(e) = theme::save(file, self.theme)
+                {
+                    self.message = Some(format!("cannot save the theme: {e}"));
+                }
             }
             // Esc undoes one thing at a time: the message, the search, the picker itself.
             (KeyCode::Esc, _) if had_message => {}
@@ -834,7 +840,7 @@ impl App {
         {
             self.message = Some(question);
             self.checking = !self.heard(id.0);
-            self.asked = Some(id);
+            self.asked = Some((Wish::Open, id));
             return Action::Stay;
         }
         let is_closed =
@@ -854,6 +860,112 @@ impl App {
                 Action::Stay
             }
         }
+    }
+
+    /// Deletes the selected session if it is the one you have `confirmed`. Before that it asks.
+    fn delete(&mut self, confirmed: Option<&Id>) -> Action {
+        let Some(item) = self.current() else {
+            return Action::Stay;
+        };
+        let id = item.id();
+        // The list can change while you are reading the question.
+        if confirmed.is_some_and(|confirmed| *confirmed != id) {
+            return Action::Stay;
+        }
+        let is_known = self.status(&item.session).is_some();
+        let files = sources::files(&item.session, &self.roots);
+        let files = files.and_then(|files| match self.obstacle(&id, &files) {
+            Some(reason) => Err(reason),
+            None => Ok(files),
+        });
+        let files = match files {
+            Ok(files) => files,
+            Err(reason) => {
+                self.message = Some(reason);
+                return Action::Stay;
+            }
+        };
+        self.checking = !self.heard(id.0);
+        if confirmed.is_some() && !self.checking {
+            return Action::Delete(id, files);
+        }
+        let question = match (self.checking, is_known) {
+            (true, _) => "Checking whether this session is open…\nEsc: cancel",
+            (_, true) => {
+                "Delete this session?\n\
+                Enter: move it to the Recycle Bin   Esc: cancel"
+            }
+            (_, false) => {
+                "Delete this session? Make sure that it is not open anywhere.\n\
+                Enter: move it to the Recycle Bin   Esc: cancel"
+            }
+        };
+        self.message = Some(question.to_owned());
+        self.asked = Some((Wish::Delete, id));
+        Action::Stay
+    }
+
+    /// Why a session cannot be deleted, if it is already known.
+    fn obstacle(&self, id: &Id, files: &[PathBuf]) -> Option<String> {
+        // A branch of a Codex session goes on from its log.
+        let needs = |item: &&Item| {
+            let mut logs = item.session.logs.iter();
+            let is_in = |log: &Log| files.iter().any(|file| log.path.starts_with(file));
+            item.id() != *id && logs.any(is_in)
+        };
+        if let Some(other) = self.items.iter().find(needs) {
+            let title = &other.session.title;
+            return Some(format!(
+                "This session cannot be deleted, another one goes on from it:\n{title}"
+            ));
+        }
+        let (agent, id) = id;
+        if !self.heard(*agent) {
+            return None;
+        }
+        let closed = self.closed.get(id).filter(|_| *agent == Agent::Codex);
+        if closed.is_some_and(|at| at.elapsed() < CODEX_KEEPS) {
+            let reason = "Codex has not let go of this session yet. Try again in a minute.";
+            return Some(reason.to_owned());
+        }
+        let (_, report) = self.reports.get(agent)?;
+        // The files of subagents have their IDs in their names.
+        let is_in = |id: &String| {
+            let mut names = files.iter().filter_map(|file| file.file_name()?.to_str());
+            names.any(|name| name.contains(id.as_str()))
+        };
+        if report.open.keys().any(|other| other != id && is_in(other)) {
+            let reason = "A subagent of this session is still open. Try again in a minute.";
+            return Some(reason.to_owned());
+        }
+        let open = report.open.get(id).filter(|open| !open.asleep)?;
+        let state = state(open);
+        let mut reason = format!("This session is open {state}. Close it before deleting it.");
+        if *agent == Agent::Claude {
+            reason += "\nIf it is in the background: Ctrl+X in `claude agents`.";
+        }
+        Some(reason)
+    }
+
+    /// The files of a session have been moved to the Recycle Bin, or not. Each of them is there
+    /// on its own.
+    fn forget(&mut self, id: &Id, files: usize, result: Result<(), String>) {
+        self.deleted = Some(Instant::now());
+        self.message = Some(match result {
+            Ok(()) => {
+                self.items.retain(|item| item.id() != *id);
+                self.refresh();
+                // The next session takes its place.
+                self.select(self.selected);
+                match files {
+                    1 => "Deleted. You can restore it from the Recycle Bin.".to_owned(),
+                    _ => format!(
+                        "Deleted. To restore it, take all {files} items back from the Recycle Bin."
+                    ),
+                }
+            }
+            Err(reason) => reason,
+        });
     }
 
     /// Opens the line for a new chat: at first in the folder and with the agent of the selected
@@ -913,31 +1025,34 @@ impl App {
         if open.asleep {
             return None;
         }
-        let state = match open.status {
-            Some(status) => format!("({})", status.name()),
-            None => "in another program".to_owned(),
-        };
+        let state = state(open);
         Some(format!(
             "This session is already open {state}.\nEnter: open anyway   Esc: cancel"
         ))
     }
 
-    /// Opens the session that was waiting for the answer of its agent.
+    /// Goes on with the session that was waiting for the answer of its agent.
     fn go_on(&mut self) -> Action {
-        let heard = matches!(&self.asked, Some((agent, _)) if self.heard(*agent));
-        if !self.checking || !heard {
+        let asked = self.asked.clone();
+        let is_heard = |(_, id): &(Wish, Id)| self.checking && self.heard(id.0);
+        let Some((wish, id)) = asked.filter(is_heard) else {
             return Action::Stay;
-        }
+        };
         self.message = None;
-        let asked = self.asked.take();
+        self.asked = None;
         // With its new status the session may have left the tab.
-        if self.current().map(Item::id) != asked {
+        if self.current().map(Item::id) != Some(id) {
             return Action::Stay;
         }
-        self.open(None)
+        match wish {
+            Wish::Open => self.open(None),
+            Wish::Delete => self.delete(None),
+        }
     }
 
     fn draw(&mut self, buf: &mut Buffer) {
+        let theme = self.theme;
+        buf.set_style(buf.area, theme.base);
         let Rect { width, height, .. } = buf.area;
         let wide = width >= PREVIEW_FROM;
         // The width of the list and of the preview, without the frame.
@@ -960,15 +1075,15 @@ impl App {
             if wide {
                 rule = rule + middle + &"─".repeat(right.into());
             }
-            put(buf, 0, y, width, Line::styled(rule + end, FRAME));
+            put(buf, 0, y, width, Line::styled(rule + end, theme.frame));
         }
         for y in (3..4).chain(5..5 + rows) {
             for x in [0, left + 1, width.saturating_sub(1)] {
-                put(buf, x, y, 1, Line::styled("│", FRAME));
+                put(buf, x, y, 1, Line::styled("│", theme.frame));
             }
         }
         let line = match &self.new_chat {
-            Some(chat) => chat.line(left.into()),
+            Some(chat) => chat.line(left.into(), theme),
             None => self.search_line(left.into()),
         };
         put(buf, 1, 3, left, line);
@@ -980,12 +1095,13 @@ impl App {
                     let mut line = vec![Span::raw(" ")];
                     line.extend(self.marked(name, Style::new().bold()));
                     if !remark.is_empty() {
-                        line.push(Span::styled(format!("  {remark}"), DIM));
+                        line.push(Span::styled(format!("  {remark}"), theme.dim));
                     }
                     let mut line = Line::from(line);
                     // To the end of the column with the ages.
                     let rest = usize::from(left).saturating_sub(line.width() + 2);
-                    line.push_span(Span::styled(format!(" {}", "─".repeat(rest)), FRAME));
+                    let rule = format!(" {}", "─".repeat(rest));
+                    line.push_span(Span::styled(rule, theme.frame));
                     line
                 }
                 Row::Session(n) => self.session_line(*n, left.into()),
@@ -998,7 +1114,7 @@ impl App {
             } else {
                 " nothing found"
             };
-            put(buf, 1, 5, left, Line::styled(text, DIM));
+            put(buf, 1, 5, left, Line::styled(text, theme.dim));
         }
 
         if let (true, Some(item)) = (wide, self.current()) {
@@ -1037,7 +1153,8 @@ impl App {
         let room = width.saturating_sub(text_width(name) + text_width(&filters));
         let here = fit_end(&short(&self.here), room);
         let gap = " ".repeat(room.saturating_sub(text_width(&here)));
-        Line::from(vec![name.bold(), Span::styled(here + &gap + &filters, DIM)])
+        let rest = Span::styled(here + &gap + &filters, self.theme.dim);
+        Line::from(vec![name.bold(), rest])
     }
 
     fn tabs(&self, wide: bool) -> Line<'static> {
@@ -1052,41 +1169,58 @@ impl App {
             line.push(if n == self.tab {
                 tab.bold().reversed()
             } else {
-                tab.fg(DIM)
+                tab.fg(self.theme.dim)
             });
         }
         Line::from(line)
     }
 
     fn search_line(&self, width: usize) -> Line<'static> {
+        let theme = self.theme;
         let query = fit_end(&self.query, width.saturating_sub(4));
         let mut line = vec![
-            Span::styled(" › ", GREEN),
+            Span::styled(" › ", theme.status(Status::Working)),
             query.bold(),
-            Span::styled("█", DIM),
+            Span::styled("█", theme.dim),
         ];
         if self.query.is_empty() {
-            line.push(Span::styled(" search: title, project, your messages", DIM));
+            let hint = " search: title, project, your messages";
+            line.push(Span::styled(hint, theme.dim));
         }
         if let Some(query) = &self.other_layout {
-            line.push(Span::styled(format!("  layout: {query}"), YELLOW));
+            let layout = format!("  layout: {query}");
+            line.push(Span::styled(layout, theme.message));
         }
         Line::from(line)
     }
 
+    /// The circle before a session. Without a known status there is none.
+    fn circle(&self, status: Option<Status>) -> Span<'static> {
+        let circle = match status {
+            None => return Span::raw(" "),
+            Some(Status::Inactive) => "○",
+            Some(_) => "●",
+        };
+        Span::styled(
+            circle,
+            status.map_or(Color::Reset, |s| self.theme.status(s)),
+        )
+    }
+
     fn session_line(&self, n: usize, width: usize) -> Line<'static> {
+        let theme = self.theme;
         let item = &self.items[self.shown[n]];
         let (base, faint, marker) = if n == self.selected {
-            (SELECTED, SELECTED, "▎ ")
+            (theme.selected, theme.selected, "▎ ")
         } else {
-            (Style::new(), Style::new().fg(DIM), "  ")
+            (Style::new(), Style::new().fg(theme.dim), "  ")
         };
         let agent = item.session.agent;
         let mut line = vec![
             Span::styled(marker, base),
-            circle(self.status(&item.session)),
+            self.circle(self.status(&item.session)),
             Span::raw(" "),
-            Span::styled(format!("{:<9}", agent.name()), agent_color(agent)),
+            Span::styled(format!("{:<9}", agent.name()), theme.agent(agent)),
         ];
         // Then the title, the project if there are no groups, and the age.
         let project = if self.grouped { 0 } else { 13 };
@@ -1111,19 +1245,20 @@ impl App {
     }
 
     fn preview(&self, item: &Item, width: usize, rows: usize) -> Vec<Line<'static>> {
-        let session = &item.session;
+        let (session, theme) = (&item.session, self.theme);
         let mut about = Vec::new();
         if let Some(status) = self.status(session) {
             let name = format!(" {}", status.name());
-            about.push(circle(Some(status)));
-            about.push(Span::styled(name, status_color(status)));
-            about.push(Span::styled(" · ", DIM));
+            about.push(self.circle(Some(status)));
+            about.push(Span::styled(name, theme.status(status)));
+            about.push(Span::styled(" · ", theme.dim));
         }
         let agent = session.agent;
-        about.push(Span::styled(agent.name(), agent_color(agent)));
+        about.push(Span::styled(agent.name(), theme.agent(agent)));
 
         let field = |name: &'static str, value: String| {
-            Line::from(vec![Span::styled(format!("{name:<8}"), DIM), value.into()])
+            let name = Span::styled(format!("{name:<8}"), theme.dim);
+            Line::from(vec![name, value.into()])
         };
         let report = self.reports.get(&session.agent);
         let open = report.and_then(|(_, report)| report.open.get(&session.id));
@@ -1136,7 +1271,8 @@ impl App {
         };
         let mut lines = self.excerpt(&session.title, width, usize::MAX, Style::new().bold());
         lines.extend([Line::from(about), Line::default()]);
-        lines.extend(reason.map(|reason| field("reason", fit(reason, room)).fg(YELLOW)));
+        let urgent = theme.status(Status::NeedsYou);
+        lines.extend(reason.map(|reason| field("reason", fit(reason, room)).fg(urgent)));
         lines.extend([
             field("folder", fit_end(&short(&session.cwd), room)),
             field("branch", fit(branch, room)),
@@ -1149,7 +1285,7 @@ impl App {
             } else {
                 "earlier prompt"
             };
-            lines.push(Line::styled(name, DIM));
+            lines.push(Line::styled(name, theme.dim));
             let rows = rows.saturating_sub(lines.len());
             lines.extend(self.excerpt(prompt, width, rows, Style::new()));
         }
@@ -1169,7 +1305,10 @@ impl App {
         };
         let lines = lines.into_iter().skip(skip).take(rows);
         lines
-            .map(|line| Line::from(highlight(&text[line.clone()], &found[line], style)))
+            .map(|line| {
+                let mark = self.theme.found;
+                Line::from(highlight(&text[line.clone()], &found[line], style, mark))
+            })
             .collect()
     }
 
@@ -1192,21 +1331,23 @@ impl App {
     }
 
     fn marked(&self, text: &str, style: Style) -> Vec<Span<'static>> {
-        highlight(text, &search::matches(text, &self.words), style)
+        let found = search::matches(text, &self.words);
+        highlight(text, &found, style, self.theme.found)
     }
 
     fn footer(&self, width: usize) -> Vec<Line<'static>> {
+        let theme = self.theme;
         if let Some(message) = &self.message {
             return wrap(message, width.saturating_sub(2))
                 .into_iter()
-                .map(|line| Line::styled(format!(" {}", &message[line]), YELLOW))
+                .map(|line| Line::styled(format!(" {}", &message[line]), theme.message))
                 .collect();
         }
-        let keys = |keys: &[(&'static str, &'static str)]| {
+        let keys = |keys: &[(&'static str, &str)]| {
             let mut line = vec![Span::raw(" ")];
             for (key, name) in keys {
                 line.push(key.bold());
-                line.push(Span::styled(format!(" {name}  "), DIM));
+                line.push(Span::styled(format!(" {name}  "), theme.dim));
             }
             Line::from(line)
         };
@@ -1236,7 +1377,13 @@ impl App {
                 ("Shift+Tab", "agent"),
                 ("Esc", esc),
             ]),
-            keys(&[("Shift+Enter", "new chat"), ("←→", "status"), ("^G", group)]),
+            keys(&[
+                ("Shift+Enter", "new chat"),
+                ("Del", "delete"),
+                ("←→", "status"),
+                ("^G", group),
+                ("^T", &format!("theme: {}", theme.name)),
+            ]),
         ]
     }
 }
@@ -1291,7 +1438,7 @@ impl NewChat {
         }
     }
 
-    fn line(&self, width: usize) -> Line<'static> {
+    fn line(&self, width: usize, theme: &Theme) -> Line<'static> {
         let (agent, _) = self.agents[self.agent];
         let name = " new chat › ";
         // The arrows and the spaces around the agent, and the cursor.
@@ -1300,23 +1447,34 @@ impl NewChat {
         let (before, after) = self.typed.split_at(self.cursor);
         let before = fit_end(before, room - text_width(after).min(room / 2));
         let after = fit(after, room.saturating_sub(text_width(&before)));
-        let mut line = Line::from(vec![Span::styled(name, GREEN), before.bold()]);
+        let mut line = Line::from(vec![
+            Span::styled(name, theme.status(Status::Working)),
+            before.bold(),
+        ]);
         let mut rest = after.chars();
         match rest.next() {
             Some(c) => line.extend([
                 c.to_string().bold().reversed(),
                 rest.as_str().to_owned().bold(),
             ]),
-            None => line.push_span(Span::styled("█", DIM)),
+            None => line.push_span(Span::styled("█", theme.dim)),
         }
         if self.typed.is_empty() {
-            line.push_span(Span::styled(" path of a folder", DIM));
+            line.push_span(Span::styled(" path of a folder", theme.dim));
         }
         let gap = width.saturating_sub(line.width() + agent.name().len() + 5);
-        line.push_span(Span::styled(" ".repeat(gap) + "‹ ", DIM));
-        line.push_span(Span::styled(agent.name(), agent_color(agent)));
-        line.push_span(Span::styled(" › ", DIM));
+        line.push_span(Span::styled(" ".repeat(gap) + "‹ ", theme.dim));
+        line.push_span(Span::styled(agent.name(), theme.agent(agent)));
+        line.push_span(Span::styled(" › ", theme.dim));
         line
+    }
+}
+
+/// Where a session is open or what it is doing there.
+fn state(open: &Open) -> String {
+    match open.status {
+        Some(status) => format!("({})", status.name()),
+        None => "in another program".to_owned(),
     }
 }
 
@@ -1337,14 +1495,14 @@ fn text_width(text: &str) -> usize {
     Span::raw(text).width()
 }
 
-/// Colors the matches in a text. `found` tells for every byte whether it belongs to one.
-fn highlight(text: &str, found: &[bool], style: Style) -> Vec<Span<'static>> {
+/// Marks the matches in a text. `found` tells for every byte whether it belongs to one.
+fn highlight(text: &str, found: &[bool], style: Style, mark: Style) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut start = 0;
     for end in 1..=text.len() {
         if end == text.len() || found[end] != found[start] {
             let style = if found[start] {
-                style.patch(MATCH)
+                style.patch(mark)
             } else {
                 style
             };
@@ -1469,9 +1627,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::session::Log;
     use crate::sources::{TempDir, fixture};
-    use crate::status::Open;
+    use crate::theme::THEMES;
 
     const HERE: &str = r"C:\dev\simplePicker";
     const DAY: u64 = 24 * 60;
@@ -1493,9 +1650,14 @@ mod tests {
         )
     }
 
+    /// Before anything is read. There are no folders of agents.
+    fn new_app() -> App {
+        App::new(PathBuf::from(HERE), sources::roots(&fixture("nowhere")))
+    }
+
     /// No session of Claude Code and Codex is open, nothing is known about the others.
     fn app(items: Vec<Item>) -> App {
-        let mut app = App::new(PathBuf::from(HERE));
+        let mut app = new_app();
         app.reading = false;
         app.items = items;
         app.items.sort_by_key(|i| Reverse(i.session.updated));
@@ -1602,7 +1764,8 @@ mod tests {
     /// Everything on the screen that is highlighted as a match.
     fn highlighted(app: &mut App) -> String {
         let buf = draw(app, 100, 30);
-        let cells = buf.content().iter().filter(|c| Some(c.bg) == MATCH.bg);
+        let mark = app.theme.found.bg;
+        let cells = buf.content().iter().filter(|c| Some(c.bg) == mark);
         cells.map(Cell::symbol).collect()
     }
 
@@ -1666,7 +1829,7 @@ mod tests {
 │  ○ claude   Симплекс-метод, звіт                        5d │                                     │
 └────────────────────────────────────────────────────────────┴─────────────────────────────────────┘
  ↑↓ move  Enter resume  Tab scope  Shift+Tab agent  Esc quit
- Shift+Enter new chat  ←→ status  ^G group: project";
+ Shift+Enter new chat  Del delete  ←→ status  ^G group: project  ^T theme: dark";
         assert_eq!(
             screen(&mut mock_up(), 100, 21),
             wide.trim_start_matches('\n')
@@ -1688,7 +1851,7 @@ mod tests {
 │    agy      TUI layout: две панели        simplePicker  1d │
 └────────────────────────────────────────────────────────────┘
  ↑↓ move  Enter resume  Tab scope  Shift+Tab agent  Esc quit
- Shift+Enter new chat  ←→ status  ^G group: none";
+ Shift+Enter new chat  Del delete  ←→ status  ^G group: none";
         assert_eq!(screen(&mut app, 62, 13), narrow.trim_start_matches('\n'));
     }
 
@@ -1697,16 +1860,17 @@ mod tests {
         let mut app = mock_up();
         write(&mut app, "и");
         let buf = draw(&mut app, 100, 28);
+        let theme = app.theme;
         let color = |text| cell(&buf, text).fg;
-        assert_eq!(color("● claude   Ядра"), GREEN);
-        assert_eq!(color("● claude   Fix"), YELLOW);
-        assert_eq!(color("● codex    Parser"), BLUE);
-        assert_eq!(color("○ codex    Миграция"), GRAY);
-        assert_eq!(color("● working"), GREEN);
-        assert_eq!(color("claude   Fix"), agent_color(Agent::Claude));
-        assert_eq!(color("codex    Parser"), agent_color(Agent::Codex));
-        assert_eq!(color("agy      TUI"), agent_color(Agent::Agy));
-        assert_eq!(color("35m"), DIM);
+        assert_eq!(color("● claude   Ядра"), theme.status(Status::Working));
+        assert_eq!(color("● claude   Fix"), theme.status(Status::NeedsYou));
+        assert_eq!(color("● codex    Parser"), theme.status(Status::Ready));
+        assert_eq!(color("○ codex    Миграция"), theme.status(Status::Inactive));
+        assert_eq!(color("● working"), theme.status(Status::Working));
+        assert_eq!(color("claude   Fix"), theme.agent(Agent::Claude));
+        assert_eq!(color("codex    Parser"), theme.agent(Agent::Codex));
+        assert_eq!(color("agy      TUI"), theme.agent(Agent::Agy));
+        assert_eq!(color("35m"), theme.dim);
 
         let background = |text| Some(cell(&buf, text).bg);
         for text in [
@@ -1715,9 +1879,9 @@ mod tests {
             "Ядра на asm!: find_byte и find",
             " 4m ",
         ] {
-            assert_eq!(background(text), SELECTED.bg, "{text}");
+            assert_eq!(background(text), theme.selected.bg, "{text}");
         }
-        assert_eq!(background("и find_substr"), MATCH.bg);
+        assert_eq!(background("и find_substr"), theme.found.bg);
         assert_eq!(background("Fix"), Some(Color::Reset));
 
         let active = |text| cell(&buf, text).modifier.contains(Modifier::REVERSED);
@@ -1937,7 +2101,7 @@ mod tests {
 
         press(&mut app, KeyCode::Enter);
         let buf = draw(&mut app, 100, 28);
-        assert_eq!(cell(&buf, "This session is").fg, YELLOW);
+        assert_eq!(cell(&buf, "This session is").fg, app.theme.message);
         assert!(screen(&mut app, 100, 28).ends_with(question));
         press(&mut app, KeyCode::Enter);
         assert!(screen(&mut app, 100, 28).trim_end().ends_with(&error));
@@ -1946,7 +2110,7 @@ mod tests {
         for key in [KeyCode::Esc, KeyCode::Up, KeyCode::Backspace] {
             press(&mut app, KeyCode::Enter);
             press(&mut app, key);
-            assert!(screen(&mut app, 100, 28).ends_with("group: project"));
+            assert!(screen(&mut app, 100, 28).ends_with("theme: dark"));
             press(&mut app, KeyCode::Enter);
             assert!(screen(&mut app, 100, 28).ends_with(question));
         }
@@ -2018,9 +2182,15 @@ mod tests {
         assert!(text.contains("│ ● needs you · claude "), "{text}");
         assert!(text.contains("│ reason  permission prompt "), "{text}");
         let buf = draw(&mut app, 100, 28);
-        assert_eq!(cell(&buf, "● needs you").fg, YELLOW);
-        assert_eq!(cell(&buf, "permission prompt").fg, YELLOW);
-        assert_eq!(cell(&buf, "reason").fg, DIM);
+        assert_eq!(
+            cell(&buf, "● needs you").fg,
+            app.theme.status(Status::NeedsYou)
+        );
+        assert_eq!(
+            cell(&buf, "permission prompt").fg,
+            app.theme.status(Status::NeedsYou)
+        );
+        assert_eq!(cell(&buf, "reason").fg, app.theme.dim);
 
         // The agent does not answer any more: its circles are gone, the others stay.
         hear(
@@ -2236,6 +2406,291 @@ mod tests {
         assert_eq!(message, Some(r"folder not found: C:\dev\<moved>"));
     }
 
+    /// Two sessions of each of these agents, the first one is selected. Their logs exist.
+    fn with_logs(dir: &TempDir, agents: &[Agent]) -> App {
+        let mut items = Vec::new();
+        for (n, &agent) in agents.iter().enumerate() {
+            for (title, minutes) in [("one", n as u64), ("two", 50 + n as u64)] {
+                let mut item = item(agent, GONE, minutes, title, &[]);
+                let path = match agent {
+                    Agent::Codex => {
+                        item.session.id = codex_id(minutes);
+                        let name =
+                            format!("rollout-2026-12-27T00-00-00-{}.jsonl", codex_id(minutes));
+                        dir.0.join(".codex").join("sessions").join(name)
+                    }
+                    _ => dir.0.join(&item.session.id).join("log.jsonl"),
+                };
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, "").unwrap();
+                item.session.logs = vec![Log { path, until: None }];
+                items.push(item);
+            }
+        }
+        let mut app = app(items);
+        app.roots = sources::roots(&dir.0);
+        app
+    }
+
+    fn codex_id(n: u64) -> String {
+        format!("01a20000-0000-7000-8000-0000000000{n:02}")
+    }
+
+    const DELETE: &str = "Delete this session?\nEnter: move it to the Recycle Bin   Esc: cancel";
+
+    #[test]
+    fn deletes_a_session_after_a_question() {
+        let dir = TempDir::new("tui-delete");
+        let mut app = with_logs(&dir, &[Agent::Claude]);
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.message.as_deref(), Some(DELETE));
+        // Any other key takes the question back, and Enter means again what it always does.
+        for key in [KeyCode::Esc, KeyCode::Up, KeyCode::Left, KeyCode::Right] {
+            press(&mut app, KeyCode::Delete);
+            press(&mut app, key);
+            assert!(app.message.is_none() && app.asked.is_none());
+            app.tab = 0;
+            app.filter();
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.message.as_deref(), Some(OPENED));
+        }
+
+        press(&mut app, KeyCode::Delete);
+        let Action::Delete(id, files) = press(&mut app, KeyCode::Enter) else {
+            panic!("nothing is deleted");
+        };
+        assert_eq!(id, (Agent::Claude, "one-0".to_owned()));
+        assert_eq!(files, [dir.0.join("one-0").join("log.jsonl")]);
+
+        // It did not work, so the session is still there.
+        app.forget(&id, 1, Err("Nothing is deleted: why".to_owned()));
+        assert_eq!((app.shown.len(), selected(&app)), (2, "one"));
+        assert_eq!(app.message.as_deref(), Some("Nothing is deleted: why"));
+        app.forget(&id, 1, Ok(()));
+        assert_eq!((app.shown.len(), selected(&app)), (1, "two"));
+        let done = "\n Deleted. You can restore it from the Recycle Bin.";
+        assert!(screen(&mut app, 100, 28).trim_end().ends_with(done));
+
+        // The second of two quick Enters is not for the session that is selected now.
+        press(&mut app, KeyCode::Enter);
+        assert!(screen(&mut app, 100, 28).trim_end().ends_with(done));
+        app.deleted = Some(Instant::now() - QUIET);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.message.as_deref(), Some(OPENED));
+
+        app.forget(&(Agent::Claude, "two-50".to_owned()), 7, Ok(()));
+        let done = "Deleted. To restore it, take all 7 items back from the Recycle Bin.";
+        assert_eq!(app.message.as_deref(), Some(done));
+        assert_eq!((app.shown.len(), app.selected), (0, 0));
+        assert!(matches!(press(&mut app, KeyCode::Delete), Action::Stay));
+        assert_eq!(app.message, None);
+    }
+
+    #[test]
+    fn a_held_enter_does_not_confirm() {
+        let dir = TempDir::new("tui-delete-held");
+        let mut app = with_logs(&dir, &[Agent::Claude]);
+        tell(&mut app, Agent::Claude, &[("one-0", Some(Status::Ready))]);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        for _ in 0..3 {
+            app.key(enter);
+            let message = app.message.as_deref().unwrap();
+            assert!(message.starts_with("This session is already open (ready)."));
+        }
+        // An agent has been started with this Enter, and it was let go of there.
+        app.came_back();
+        app.key(enter);
+        assert_eq!(app.message.as_deref(), Some(OPENED));
+    }
+
+    #[test]
+    fn does_not_delete_an_open_session() {
+        let dir = TempDir::new("tui-delete-open");
+        let mut app = with_logs(&dir, &[Agent::Claude, Agent::Codex]);
+        let refused = |app: &mut App, reason: &str| {
+            for _ in 0..2 {
+                assert!(matches!(press(app, KeyCode::Delete), Action::Stay));
+                let message = app.message.as_deref().unwrap();
+                assert!(message.starts_with(reason), "{message}");
+                assert!(app.asked.is_none());
+            }
+        };
+        for (status, state) in [
+            (Some(Status::NeedsYou), "(needs you)"),
+            (Some(Status::Working), "(working)"),
+            (Some(Status::Ready), "(ready)"),
+            (None, "in another program"),
+        ] {
+            tell(&mut app, Agent::Claude, &[("one-0", status)]);
+            refused(&mut app, &format!("This session is open {state}. Close"));
+        }
+        // It is opened while you are reading the question.
+        tell(&mut app, Agent::Claude, &[]);
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.message.as_deref(), Some(DELETE));
+        tell(&mut app, Agent::Claude, &[("one-0", Some(Status::Ready))]);
+        assert!(matches!(press(&mut app, KeyCode::Enter), Action::Stay));
+        assert!(app.message.as_ref().unwrap().contains("is open (ready)"));
+        // The selected session leaves the tab instead: the question was not about the next one.
+        tell(&mut app, Agent::Claude, &[]);
+        app.tab = 4;
+        app.filter();
+        press(&mut app, KeyCode::Delete);
+        tell(&mut app, Agent::Claude, &[("one-0", Some(Status::Ready))]);
+        assert_eq!(selected(&app), "one");
+        assert_eq!(app.current().unwrap().session.agent, Agent::Codex);
+        assert!(matches!(press(&mut app, KeyCode::Enter), Action::Stay));
+        assert_eq!(app.message, None);
+
+        // You have just left this one, and Codex still has it.
+        press(&mut app, KeyCode::Enter);
+        app.came_back();
+        app.round += 1;
+        let ready = [(&*codex_id(1), Some(Status::Ready))];
+        tell(&mut app, Agent::Codex, &ready);
+        refused(&mut app, "Codex has not let go of this session yet.");
+        tell(&mut app, Agent::Codex, &[]);
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.message.as_deref(), Some(DELETE));
+
+        // Codex goes on with a subagent of a session that you have closed.
+        let path = &app.current().unwrap().session.logs[0].path;
+        let name = format!("rollout-2026-12-27T00-00-00-{}.jsonl", codex_id(99));
+        let source = json!({"subagent": {"thread_spawn": {"parent_thread_id": codex_id(1)}}});
+        let row = json!({"type": "session_meta", "payload": {"source": source}});
+        fs::write(path.with_file_name(name), row.to_string()).unwrap();
+        tell(&mut app, Agent::Codex, &[(&codex_id(99), None)]);
+        refused(&mut app, "A subagent of this session is still open.");
+        tell(&mut app, Agent::Codex, &[(&codex_id(98), None)]);
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.message.as_deref(), Some(DELETE));
+        let action = press(&mut app, KeyCode::Enter);
+        assert!(matches!(action, Action::Delete(_, files) if files.len() == 2));
+
+        // A session of Claude Code that no program has open can be deleted.
+        let asleep = Open {
+            status: Some(Status::Ready),
+            reason: None,
+            asleep: true,
+        };
+        let report = Report {
+            answered: true,
+            open: HashMap::from([("one-0".to_owned(), asleep)]),
+        };
+        let round = app.round;
+        hear(&mut app, News::Statuses(round, Agent::Claude, report));
+        app.tab = 0;
+        app.filter();
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.message.as_deref(), Some(DELETE));
+    }
+
+    #[test]
+    fn waits_for_the_agent_before_deleting() {
+        let dir = TempDir::new("tui-delete-wait");
+        let mut app = with_logs(&dir, &[Agent::Claude]);
+        let checking = Some("Checking whether this session is open…\nEsc: cancel");
+        app.round += 1;
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.message.as_deref(), checking);
+        // Enter does not hurry it, and it does not open the session.
+        assert!(matches!(press(&mut app, KeyCode::Enter), Action::Stay));
+        assert_eq!(app.message.as_deref(), checking);
+        assert!(matches!(app.go_on(), Action::Stay));
+        assert_eq!(app.message.as_deref(), checking);
+        tell(&mut app, Agent::Claude, &[]);
+        assert!(matches!(app.go_on(), Action::Stay));
+        assert_eq!(app.message.as_deref(), Some(DELETE));
+        // The next report does not answer the question.
+        tell(&mut app, Agent::Claude, &[("two-50", Some(Status::Ready))]);
+        assert!(matches!(app.go_on(), Action::Stay));
+        assert_eq!(app.message.as_deref(), Some(DELETE));
+        let action = press(&mut app, KeyCode::Enter);
+        assert!(matches!(action, Action::Delete(..)));
+
+        app.round += 1;
+        press(&mut app, KeyCode::Delete);
+        tell(&mut app, Agent::Claude, &[("one-0", Some(Status::Working))]);
+        app.go_on();
+        assert!(app.message.as_ref().unwrap().contains("open (working)"));
+        press(&mut app, KeyCode::Esc);
+
+        // The agent does not answer. Kimi Code never tells about a window that is only open.
+        app.round += 1;
+        press(&mut app, KeyCode::Delete);
+        let report = News::Statuses(app.round, Agent::Claude, Report::default());
+        hear(&mut app, report);
+        app.go_on();
+        let question = "\n Delete this session? Make sure that it is not open anywhere.\n \
+            Enter: move it to the Recycle Bin   Esc: cancel";
+        assert!(screen(&mut app, 62, 28).ends_with(question));
+        let action = press(&mut app, KeyCode::Enter);
+        assert!(matches!(action, Action::Delete(..)));
+    }
+
+    #[test]
+    fn does_not_delete_what_another_session_needs() {
+        let dir = TempDir::new("tui-delete-branch");
+        for agent in [Agent::Codex, Agent::Copilot] {
+            let mut app = with_logs(&dir, &[agent]);
+            let files = sources::files(&app.items[0].session, &app.roots).unwrap();
+            let path = match files[0].is_dir() {
+                true => files[0].join("log.jsonl"),
+                false => files[0].clone(),
+            };
+            let until = Some(5);
+            let base = Log { path, until };
+            app.items[1].session.logs.insert(0, base);
+            press(&mut app, KeyCode::Delete);
+            let reason = "This session cannot be deleted, another one goes on from it:\ntwo";
+            assert_eq!(app.message.as_deref(), Some(reason));
+        }
+
+        // There are no files, or they are not only of this session.
+        let mut app = with_logs(&dir, &[Agent::Kimi, Agent::OpenCode]);
+        fs::remove_dir_all(dir.0.join("one-0")).unwrap();
+        press(&mut app, KeyCode::Delete);
+        let reason = "the files of this session are already gone";
+        assert_eq!(app.message.as_deref(), Some(reason));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Delete);
+        let message = app.message.as_deref().unwrap();
+        assert!(message.ends_with("\nTo delete it there: opencode session delete one-1"));
+    }
+
+    #[test]
+    fn changes_the_theme() {
+        let dir = TempDir::new("tui-theme");
+        let file = dir.0.join("theme");
+        let mut app = mock_up();
+        app.theme_file = Some(file.clone());
+        write(&mut app, "и");
+        for theme in THEMES.iter().cycle().take(THEMES.len() + 1) {
+            assert_eq!(app.theme.name, theme.name);
+            let keys = screen(&mut app, 100, 28);
+            assert!(keys.ends_with(&format!("^T theme: {}", theme.name)));
+            // Every place on the screen has the colors of the theme.
+            let mut known = vec![theme.dim, theme.frame, theme.message];
+            known.extend(TABS.iter().filter_map(|tab| Some(theme.status(tab.1?))));
+            known.extend(AGENTS.iter().flatten().map(|&agent| theme.agent(agent)));
+            let usual = |color: Option<Color>| color.unwrap_or(Color::Reset);
+            let styles = [theme.base, theme.selected, theme.found];
+            known.extend(styles.map(|style| usual(style.fg)));
+            let backs = styles.map(|style| usual(style.bg));
+            for cell in draw(&mut app, 100, 28).content() {
+                assert!(known.contains(&cell.fg) && backs.contains(&cell.bg));
+            }
+            // The key is the same in any layout.
+            ctrl(&mut app, 'е');
+            assert_eq!(theme::load(&file).name, app.theme.name);
+        }
+        assert_eq!((app.query.as_str(), app.message.is_none()), ("и", true));
+
+        app.theme_file = Some(file.join("not a folder"));
+        ctrl(&mut app, 't');
+        assert!(app.message.unwrap().starts_with("cannot save the theme: "));
+    }
+
     /// Agents that seem to be installed.
     fn agents(agents: &[Agent]) -> Vec<(Agent, PathBuf)> {
         let program = |agent: &Agent| (*agent, PathBuf::from(format!("{}.exe", agent.name())));
@@ -2269,7 +2724,7 @@ mod tests {
         let text = screen(&mut app, 62, 11);
         assert_eq!(text.trim_end(), expected.trim_start_matches('\n'));
         let buf = draw(&mut app, 62, 11);
-        assert_eq!(cell(&buf, "codex ›").fg, agent_color(Agent::Codex));
+        assert_eq!(cell(&buf, "codex ›").fg, app.theme.agent(Agent::Codex));
 
         for (key, agent) in [
             (KeyCode::Down, Agent::Kimi),
@@ -2344,7 +2799,7 @@ mod tests {
                 let chat = app.new_chat.as_ref().unwrap();
                 let (cursor, end) = (chat.cursor, chat.typed.len());
                 let under = chat.typed[cursor..].chars().next().unwrap_or('█');
-                let line = chat.line(60);
+                let line = chat.line(60, app.theme);
                 assert_eq!(line.width(), 60);
                 let reversed = |span: &&Span| span.style.add_modifier.contains(Modifier::REVERSED);
                 let seen = line
@@ -2572,7 +3027,7 @@ mod tests {
     #[test]
     fn takes_in_what_has_been_read() {
         let (sender, news) = mpsc::channel();
-        let mut app = App::new(PathBuf::from(HERE));
+        let mut app = new_app();
         assert!(!app.hear(&news));
         assert!(screen(&mut app, 100, 28).contains("reading sessions…"));
 
@@ -2783,7 +3238,7 @@ mod tests {
     #[test]
     fn goes_on_if_reading_fails() {
         let (sender, news) = mpsc::channel();
-        let mut app = App::new(PathBuf::from(HERE));
+        let mut app = new_app();
         let list = vec![item(Agent::Agy, HERE, 1, "listed", &[])];
         sender.send(News::List(list)).unwrap();
         for reason in ["the cause", "a consequence"] {

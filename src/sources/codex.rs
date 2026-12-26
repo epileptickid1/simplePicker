@@ -205,6 +205,45 @@ pub fn load(session: &Session) -> Details {
     }
 }
 
+/// All logs of a session, also those from before a revert, and then those of its subagents:
+/// `codex delete` removes the same. Other sessions can go on from them.
+pub fn files(root: &Path, id: &str) -> Vec<PathBuf> {
+    let mut rollouts = HashMap::new();
+    find_rollouts(&root.join("sessions"), &mut rollouts);
+    let rollouts: Vec<_> = rollouts.into_values().collect();
+    let parents = super::at_once(&rollouts, |rollout| {
+        (rollout.thread.clone(), parent(&rollout.path))
+    });
+    let mut threads = vec![id];
+    let mut n = 0;
+    while let Some(&thread) = threads.get(n) {
+        // A subagent can have others.
+        for (child, parent) in &parents {
+            if parent.as_deref() == Some(thread) && !threads.contains(&child.as_str()) {
+                threads.push(child);
+            }
+        }
+        n += 1;
+    }
+    let mut files = Vec::new();
+    for thread in threads {
+        for Rollout { path, .. } in rollouts.iter().filter(|r| r.thread == thread) {
+            // If a packed copy is there too, only the other one has been found.
+            let mut packed = path.clone().into_os_string();
+            packed.push(".zst");
+            files.extend([path.clone(), packed.into()]);
+        }
+    }
+    files
+}
+
+/// The session that has started this one as its subagent.
+fn parent(path: &Path) -> Option<String> {
+    let source = &meta(path)?["source"];
+    let parent = &source["subagent"]["thread_spawn"]["parent_thread_id"];
+    parent.as_str().map(str::to_owned)
+}
+
 /// The current folder and the time of the last record.
 #[derive(Default)]
 struct Place {
@@ -296,6 +335,8 @@ fn typed(text: &str) -> Option<String> {
 mod tests {
     use std::fs;
     use std::io::Write;
+
+    use serde_json::json;
 
     use super::*;
     use crate::sources::{TempDir, fixture};
@@ -391,6 +432,44 @@ mod tests {
                 (plain.id, plain.title, plain.cwd, plain.updated)
             );
         }
+    }
+
+    #[test]
+    fn subagents_belong_to_the_session() {
+        let dir = TempDir::new("codex-subagents");
+        let sessions = dir.0.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let id = |n: u32| format!("01a20000-0000-7000-8000-0000000000{n}");
+        let name = |n: u32| format!("rollout-2026-12-27T00-00-{n}-{}.jsonl", id(n));
+        let spawned_by = |n| json!({"subagent": {"thread_spawn": {"parent_thread_id": id(n)}}});
+        for (n, source, parent) in [
+            (20, json!("cli"), None),
+            (21, spawned_by(20), Some(20)),
+            (22, spawned_by(21), Some(21)),
+            // These two have started each other, which cannot be.
+            (23, spawned_by(24), Some(24)),
+            (24, spawned_by(23), Some(23)),
+            // Codex does not count a review and an attached copy as subagents.
+            (25, json!({"subagent": {"other": "guardian"}}), Some(20)),
+            (26, json!("vscode"), Some(20)),
+            (30, json!("cli"), None),
+            (31, spawned_by(30), Some(30)),
+        ] {
+            let payload =
+                json!({"id": id(n), "source": source, "parent_thread_id": parent.map(id)});
+            let row = json!({"type": "session_meta", "payload": payload});
+            fs::write(sessions.join(name(n)), row.to_string()).unwrap();
+        }
+        let of = |n| -> Vec<_> {
+            let files = files(&dir.0, &id(n)).into_iter();
+            files.filter(|file| file.exists()).collect()
+        };
+        let named =
+            |all: &[u32]| -> Vec<_> { all.iter().map(|&n| sessions.join(name(n))).collect() };
+        assert_eq!(of(20), named(&[20, 21, 22]));
+        assert_eq!(of(30), named(&[30, 31]));
+        assert_eq!(of(23), named(&[23, 24]));
+        assert_eq!(of(99), named(&[]));
     }
 
     #[test]

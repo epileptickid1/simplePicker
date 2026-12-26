@@ -1,4 +1,5 @@
-//! Finds sessions in the agents' own logs. Nothing here writes to them.
+//! Finds sessions in the agents' own logs. Nothing here writes to them, `files` only tells what
+//! belongs to a session.
 //!
 //! Each agent has two steps: `list` is quick and reads only the ends of the files that have
 //! changed, `load` reads everything and is meant for a background thread.
@@ -79,6 +80,34 @@ pub fn load(session: &Session) -> Details {
         Agent::Kimi => kimi::load(session),
         Agent::Copilot => copilot::load(session),
         Agent::OpenCode => opencode::load(session),
+    }
+}
+
+/// The files and folders of a session, to delete them. The first one is the most likely to be
+/// in use. An error is a message for you.
+pub fn files(session: &Session, roots: &Roots) -> Result<Vec<PathBuf>, String> {
+    let mut files = match session.agent {
+        Agent::Claude => claude::files(session),
+        Agent::Codex => codex::files(&roots.codex, &session.id),
+        Agent::Agy => agy::files(&roots.agy, &session.id),
+        // Everything is in a folder with the name of the session.
+        Agent::Kimi | Agent::Copilot => {
+            let mut dirs = session.logs.iter().flat_map(|log| log.path.ancestors());
+            let dir = dirs.find(|dir| file_name(dir) == session.id);
+            dir.map(Path::to_owned).into_iter().collect()
+        }
+        Agent::OpenCode => {
+            return Err(format!(
+                "OpenCode keeps all sessions in one database, so there are no files to delete.\n\
+                To delete it there: opencode session delete {}",
+                session.id
+            ));
+        }
+    };
+    files.retain(|file| file.exists());
+    match files.is_empty() {
+        true => Err("the files of this session are already gone".to_owned()),
+        false => Ok(files),
     }
 }
 
@@ -648,6 +677,118 @@ null
     #[test]
     fn missing_agents_give_an_empty_list() {
         assert!(list(&roots(&fixture("nowhere"))).is_empty());
+    }
+
+    #[test]
+    fn knows_the_files_of_each_session() {
+        let dir = TempDir::new("files");
+        copy(&fixture(""), &dir.0, "");
+        let roots = roots(&dir.0);
+        let sessions = list(&roots);
+        assert_eq!(sessions.len(), 12);
+        // The rest of what agy keeps about a conversation, and a packed copy of a log of Codex.
+        let agy = "a9000000-0000-4000-8000-000000000001";
+        let more = [
+            format!("conversations/{agy}.db"),
+            format!("conversations/{agy}.db-wal"),
+            format!("annotations/{agy}.pbtxt"),
+            format!("presence/{agy}.lock"),
+        ];
+        for file in &more {
+            let file = roots.agy.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+        let codex = "01a20000-0000-7000-8000-00000000000";
+        let packed = format!("sessions/2026/12/10/rollout-2026-12-10T09-00-00-{codex}1.jsonl.zst");
+        fs::write(roots.codex.join(&packed), "").unwrap();
+
+        let of = |agent: Agent, id: &str| -> Vec<String> {
+            let mut sessions = sessions.iter();
+            let session = sessions.find(|s| (s.agent, s.id.as_str()) == (agent, id));
+            let files = files(session.unwrap(), &roots).unwrap();
+            let mut files: Vec<_> = files
+                .iter()
+                .map(|file| file.strip_prefix(&dir.0).unwrap().to_str().unwrap())
+                .map(|file| file.replace('\\', "/"))
+                .collect();
+            files[1..].sort();
+            files
+        };
+        let claude = "c1a0de00-0000-4000-8000-00000000000";
+        let folder = ".claude/projects/C--dev-simplePicker";
+        assert_eq!(
+            of(Agent::Claude, &format!("{claude}1")),
+            [
+                format!("{folder}/{claude}1.jsonl"),
+                format!("{folder}/{claude}1")
+            ]
+        );
+        // This one has no subagents.
+        assert_eq!(
+            of(Agent::Claude, &format!("{claude}2")),
+            [format!(".claude/projects/C--dev-shop-api/{claude}2.jsonl")]
+        );
+        let mut all = of(Agent::Codex, &format!("{codex}1"));
+        all.sort();
+        assert_eq!(
+            all,
+            [
+                format!(".codex/{}", packed.trim_end_matches(".zst")),
+                format!(".codex/{packed}"),
+                format!(
+                    ".codex/sessions/2026/12/12/rollout-2026-12-12T09-00-00-{codex}1_{codex}9.jsonl"
+                ),
+                // Its subagent.
+                format!(".codex/sessions/2026/12/16/rollout-2026-12-16T09-00-00-{codex}4.jsonl"),
+            ]
+        );
+        let root = ".gemini/antigravity-cli";
+        let [db, wal, notes, lock] = more.map(|file| format!("{root}/{file}"));
+        assert_eq!(
+            of(Agent::Agy, agy),
+            [db, notes, format!("{root}/brain/{agy}"), wal, lock]
+        );
+        let kimi = "session_c1b0de00-0000-4000-8000-000000000001";
+        assert_eq!(
+            of(Agent::Kimi, kimi),
+            [format!(
+                ".kimi-code/sessions/wd_simplepicker_0a1b2c3d4e5f/{kimi}"
+            )]
+        );
+        let copilot = "c0b0de00-0000-4000-8000-000000000001";
+        assert_eq!(
+            of(Agent::Copilot, copilot),
+            [format!(".copilot/session-state/{copilot}")]
+        );
+    }
+
+    #[test]
+    fn each_session_can_be_deleted_alone() {
+        let whole = known(&fixture(""));
+        for (n, (session, _)) in whole.iter().enumerate() {
+            let dir = TempDir::new(&format!("alone-{n}"));
+            copy(&fixture(""), &dir.0, "");
+            let roots = roots(&dir.0);
+            let copied = list(&roots);
+            let copied = copied.iter().find(|s| s.id == session.id).unwrap();
+            for file in files(copied, &roots).unwrap() {
+                match file.is_dir() {
+                    true => fs::remove_dir_all(file).unwrap(),
+                    false => fs::remove_file(file).unwrap(),
+                }
+            }
+            let ids = |all: &[(Session, Vec<String>)]| -> Vec<_> {
+                all.iter()
+                    .map(|(s, prompts)| (s.id.clone(), prompts.clone()))
+                    .collect()
+            };
+            let mut expected = ids(&whole);
+            expected.remove(n);
+            assert_eq!(ids(&known(&dir.0)), expected);
+            // There is nothing more to delete.
+            assert!(files(copied, &roots).is_err());
+        }
     }
 
     /// What has been listed before must not change what is listed now.

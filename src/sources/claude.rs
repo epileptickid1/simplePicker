@@ -117,6 +117,13 @@ pub fn load(session: &Session) -> Details {
     }
 }
 
+/// The log and the folder next to it, with subagents and long results of tools.
+pub fn files(session: &Session) -> Vec<PathBuf> {
+    let logs = session.logs.iter().map(|log| &log.path);
+    logs.flat_map(|log| [log.clone(), log.with_extension("")])
+        .collect()
+}
+
 /// Your name for the session, then the generated title, then the summary: the order Claude Code uses.
 #[derive(Default)]
 struct Titles {

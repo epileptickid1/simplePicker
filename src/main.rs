@@ -5,6 +5,8 @@ mod search;
 mod session;
 mod sources;
 mod status;
+mod theme;
+mod trash;
 mod tui;
 
 use std::process::ExitCode;
