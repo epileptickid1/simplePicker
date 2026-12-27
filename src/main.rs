@@ -6,6 +6,7 @@ mod kernels;
 mod launch;
 mod search;
 mod session;
+mod slide;
 mod sources;
 mod status;
 mod terminal;

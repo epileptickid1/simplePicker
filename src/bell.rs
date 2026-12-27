@@ -74,6 +74,18 @@ impl Bell {
         Ok((count > 0).then_some(record[0]))
     }
 
+    /// Whether a key has been pressed, not counting Shift, Ctrl, Alt and the like. Everything stays
+    /// there.
+    pub fn is_pressed(&self) -> io::Result<bool> {
+        const ONLY_WITH_OTHERS: [u16; 7] = [0x10, 0x11, 0x12, 0x14, 0x5b, 0x5c, 0x90];
+        let mut records = [Record::default(); 32];
+        let count = self.read(PeekConsoleInputW, &mut records)? as usize;
+        Ok(records[..count].iter().any(|record| {
+            let is_down = record.key() == Some(true) && !record.is_sent();
+            is_down && !ONLY_WITH_OTHERS.contains(&record.code)
+        }))
+    }
+
     fn read(&self, read: ReadRecords, records: &mut [Record]) -> io::Result<u32> {
         let (len, mut count) = (records.len() as u32, 0);
         // SAFETY: `Record` has the layout of INPUT_RECORD, and there is room for as many of them

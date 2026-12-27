@@ -1,7 +1,8 @@
 //! Claude Code: `projects/<folder>/<id>.jsonl`.
 
 use std::path::{Path, PathBuf};
-use std::slice;
+use std::time::Duration;
+use std::{fs, slice};
 
 use serde_json::Value;
 
@@ -117,6 +118,41 @@ pub fn load(session: &Session) -> Details {
     }
 }
 
+/// Whether something may be planned for later. Only the program that is running knows its plans, and
+/// its log shows that there have been some.
+pub fn is_waiting(session: &Session) -> bool {
+    // A loop goes to sleep for an hour at most. Until then its log stays the same.
+    const LONGEST_SLEEP: Duration = Duration::from_secs(65 * 60);
+    session.logs.iter().any(|log| {
+        let changed = fs::metadata(&log.path).and_then(|about| about.modified());
+        let passed = changed.map(|at| at.elapsed().unwrap_or_default());
+        let may_sleep = passed.is_ok_and(|passed| passed < LONGEST_SLEEP);
+        let Ok(mut lines) = Lines::open(&log.path) else {
+            return false;
+        };
+        while let Some(line) = lines.next_line() {
+            // The names are also in the descriptions of all tools, those are no calls.
+            let is_call = super::contains(line, r#""tool_use""#)
+                && ["CronCreate", "ScheduleWakeup"]
+                    .iter()
+                    .any(|tool| super::contains(line, tool));
+            let Some(row) = is_call.then(|| super::parse(line)).flatten() else {
+                continue;
+            };
+            let mut parts = row["message"]["content"].as_array().into_iter().flatten();
+            if parts.any(|part| match part["name"].as_str() {
+                _ if part["type"] != "tool_use" => false,
+                Some("CronCreate") => true,
+                Some("ScheduleWakeup") => may_sleep,
+                _ => false,
+            }) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 /// The log and the folder next to it, with subagents and long results of tools.
 pub fn files(session: &Session) -> Vec<PathBuf> {
     let logs = session.logs.iter().map(|log| &log.path);
@@ -207,6 +243,8 @@ fn typed(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use std::fs;
 
     use super::*;
@@ -244,6 +282,47 @@ mod tests {
                 ("оформи звіт про симплекс-метод", r"C:\dev\labs", None),
             ]
         );
+    }
+
+    #[test]
+    fn knows_whether_something_is_planned() {
+        let dir = TempDir::new("claude-waiting");
+        let log = dir.0.join("1.jsonl");
+        let session = Session {
+            agent: Agent::Claude,
+            id: "1".to_owned(),
+            title: String::new(),
+            cwd: PathBuf::new(),
+            branch: None,
+            updated: SystemTime::now(),
+            logs: vec![Log {
+                path: log.clone(),
+                until: None,
+            }],
+        };
+        let uses = |tool: &str| {
+            format!(r#"{{"message":{{"content":[{{"type":"tool_use","name":"{tool}"}}]}}}}"#)
+        };
+        for (tool, now, after_hours) in [
+            ("Bash", false, false),
+            ("ScheduleWakeup", true, false),
+            ("CronCreate", true, true),
+        ] {
+            fs::write(&log, uses(tool)).unwrap();
+            assert_eq!(is_waiting(&session), now, "{tool}");
+            let file = fs::File::options().write(true).open(&log).unwrap();
+            let earlier = SystemTime::now() - Duration::from_secs(2 * 3600);
+            file.set_modified(earlier).unwrap();
+            assert_eq!(is_waiting(&session), after_hours, "{tool}");
+        }
+        // Nobody has used it: a text about it, and the descriptions of all tools.
+        for other in [
+            r#"{"message":{"content":[{"type":"text","text":"\"tool_use\" CronCreate"}]}}"#,
+            r#"{"tools":[{"name":"CronCreate","description":"tool_use"}],"type":"tool_use"}"#,
+        ] {
+            fs::write(&log, other).unwrap();
+            assert!(!is_waiting(&session), "{other}");
+        }
     }
 
     #[test]

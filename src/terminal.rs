@@ -25,6 +25,8 @@ pub const RESET: &str = concat!(
     "\x1b7\x1b[r\x1b8\x1b[m\x1b(B\x0f",
 );
 pub const DRAWN: &str = "\x1b[?2026l";
+/// The part of `RESET` that brings back the main screen.
+pub const LEAVE_ALTERNATE: &str = "\x1b[?1049l";
 
 /// The length of the escape sequence these bytes start with. `None` if it goes on after them.
 fn sequence(bytes: &[u8]) -> Option<usize> {
@@ -50,7 +52,7 @@ fn sequence(bytes: &[u8]) -> Option<usize> {
 pub struct Asked {
     /// The beginning of a sequence that was cut.
     cut: Vec<u8>,
-    is_alternate: bool,
+    pub is_alternate: bool,
     modes: BTreeMap<u16, bool>,
     /// What the keyboard is to report, for the main and for the alternate screen. The last one
     /// counts. <https://sw.kovidgoyal.net/kitty/keyboard-protocol/>
@@ -189,22 +191,35 @@ pub fn hot_key(place: u32, alt: bool, others: bool) -> Option<HotKey> {
 /// Tells a new press of a hot key from one that is held down: otherwise the list and the chat would
 /// take turns.
 #[derive(Default)]
-pub struct Held(Option<(u32, Instant)>);
+pub struct Held {
+    /// The place of the key, and until when a press is only a repeated one.
+    last: Option<(u32, Instant)>,
+    /// This terminal tells when a key is let go of.
+    is_told: bool,
+}
 
 impl Held {
     /// The key on this place is down. Returns whether this is a new press.
     pub fn press(&mut self, place: u32, now: Instant) -> bool {
         // Not every terminal tells when a key is let go of. But a held one is repeated: after half
-        // a second for the first time and then many times in a second.
+        // a second for the first time, or after a whole one if you have set it so, and then many
+        // times in a second. The list may be moving meanwhile.
         const FIRST: Duration = Duration::from_millis(600);
-        const NEXT: Duration = Duration::from_millis(100);
-        let is_held = matches!(self.0, Some((held, until)) if held == place && now < until);
-        self.0 = Some((place, now + if is_held { NEXT } else { FIRST }));
+        const FIRST_AT_MOST: Duration = Duration::from_millis(1200);
+        const NEXT: Duration = Duration::from_millis(300);
+        let is_held = matches!(self.last, Some((held, until)) if held == place && now < until);
+        let limit = match (is_held, self.is_told) {
+            (true, _) => NEXT,
+            (false, true) => FIRST_AT_MOST,
+            (false, false) => FIRST,
+        };
+        self.last = Some((place, now + limit));
         !is_held
     }
 
     pub fn release(&mut self, place: u32) {
-        self.0 = self.0.filter(|(held, _)| *held != place);
+        self.is_told = true;
+        self.last = self.last.filter(|(held, _)| *held != place);
     }
 }
 
@@ -229,6 +244,8 @@ pub struct Key {
     pub place: u32,
     pub is_enter: bool,
     pub is_down: bool,
+    /// What it types, `\r` for Enter and `\x03` for Ctrl+C.
+    pub letter: Option<char>,
 }
 
 /// Takes the next part of the input. `None` if there is nothing or only the beginning of one.
@@ -272,6 +289,7 @@ fn key(sequence: &str) -> Option<Key> {
             place,
             is_enter: false,
             is_down: true,
+            letter: None,
         });
     }
     let body = sequence.strip_prefix("\x1b[")?;
@@ -284,14 +302,20 @@ fn key(sequence: &str) -> Option<Key> {
     // <https://github.com/microsoft/terminal/blob/main/doc/specs/%234999%20-%20Improved%20keyboard%20handling%20in%20Conpty.md>
     if end == '_' {
         let mut number = || field()?.first().copied()?;
-        let (code, place, _letter) = (number()?, number()?, number()?);
+        let (code, place, letter) = (number()?, number()?, number()?);
         let (is_down, state) = (number()? != 0, number()?);
         let (alt, others) = modifiers(state);
+        // With AltGr there is Ctrl too. Enter with another key is not the end of a message.
+        let is_letter = match letter {
+            13 => !alt && !others,
+            _ => !alt || others,
+        };
         return Some(Key {
             hot: hot_key(place, alt, others),
             place,
             is_enter: code == 13,
             is_down,
+            letter: char::from_u32(letter).filter(|_| is_letter && letter != 0),
         });
     }
     let codes = field()?;
@@ -309,13 +333,73 @@ fn key(sequence: &str) -> Option<Key> {
     // The first two bits after subtracting one are Shift and Alt, after six more there are only
     // Caps Lock and Num Lock.
     let modifiers = number(&state, 0).unwrap_or(1).saturating_sub(1) & 0x3f;
+    let letter = char::from_u32(code).filter(|_| end == 'u');
+    let letter = match (modifiers, letter) {
+        (0, letter) => letter,
+        (1, letter) => letter.filter(|c| !c.is_control()),
+        (4, Some(c)) if search::latin_key(c) == 'c' => Some('\x03'),
+        _ => None,
+    };
     Some(Key {
         hot: hot_key(place, modifiers & 2 != 0, modifiers & !2 != 0),
         place,
         is_enter: end == 'u' && code == 13,
         // One is a press, two is a repeated one.
         is_down: number(&state, 1) != Some(3),
+        letter,
     })
+}
+
+/// What has become of your messages in a chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Said {
+    /// There were none.
+    Nothing,
+    Sent,
+    /// The last one is only typed.
+    Unsent,
+}
+
+/// Finds out whether there is something typed that is not sent yet. It does not know what an agent
+/// does with its keys, so it may be wrong: then a chat stays open for nothing.
+#[derive(Default)]
+pub struct Draft {
+    letters: usize,
+    is_sent: bool,
+    is_pasting: bool,
+}
+
+impl Draft {
+    pub fn see(&mut self, input: &Input) {
+        match *input {
+            Input::Key(key, _) if key.is_down => key.letter.into_iter().for_each(|c| self.add(c)),
+            Input::Key(..) => {}
+            Input::Other("\x1b[200~") => self.is_pasting = true,
+            Input::Other("\x1b[201~") => self.is_pasting = false,
+            Input::Other(text) if text.starts_with('\x1b') => {}
+            Input::Other(text) => text.chars().for_each(|c| self.add(c)),
+        }
+    }
+
+    fn add(&mut self, letter: char) {
+        match letter {
+            '\r' | '\x03' if !self.is_pasting => {
+                self.letters = 0;
+                self.is_sent |= letter == '\r';
+            }
+            _ if letter.is_control() => {}
+            _ => self.letters += 1,
+        }
+    }
+
+    pub fn said(&self) -> Said {
+        match self.letters {
+            // One letter is only an answer to a question of the agent.
+            0 | 1 if self.is_sent => Said::Sent,
+            0 | 1 => Said::Nothing,
+            _ => Said::Unsent,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -479,17 +563,78 @@ mod tests {
             assert!(!held.press(41, at(repeated)));
         }
         assert!(held.press(2, at(1010)), "another key");
-        held.release(41);
-        assert!(!held.press(2, at(1020)));
-        held.release(2);
-        assert!(held.press(2, at(1030)));
-        // Nobody has told that it was let go of.
+        // Nobody has told that it was let go of, but a held key would be repeated sooner.
         assert!(held.press(2, at(1700)));
         assert!(!held.press(2, at(2000)));
-        assert!(
-            held.press(2, at(2200)),
-            "a held key would be repeated sooner"
-        );
+        assert!(held.press(2, at(2400)));
+        held.release(41);
+        assert!(!held.press(2, at(2420)));
+        held.release(2);
+        assert!(held.press(2, at(2430)));
+        // This terminal tells it, so it is held until then, even if it is repeated late.
+        assert!(!held.press(2, at(3500)));
+        assert!(!held.press(2, at(3700)));
+        // The release has got lost.
+        assert!(held.press(2, at(4100)));
+    }
+
+    #[test]
+    fn knows_what_is_not_sent_yet() {
+        let is_there = |text: &str| {
+            let mut draft = Draft::default();
+            let mut rest = text;
+            while let Some(part) = next(&mut rest) {
+                draft.see(&part);
+            }
+            draft.said() == Said::Unsent
+        };
+        let keys = |keys: &[(u32, u32)]| -> String {
+            let key = |(letter, state)| {
+                format!("\x1b[0;0;{letter};1;{state};1_\x1b[0;0;{letter};0;{state};1_")
+            };
+            keys.iter().copied().map(key).collect()
+        };
+        for (text, expected) in [
+            // An old terminal.
+            ("", false),
+            ("hi", true),
+            ("1", false),
+            ("hi\r", false),
+            ("hi\rok", true),
+            ("hi\x03", false),
+            ("\x1b[A\x1b[B\x1b[I\x1b[<0;10;20M\x1b[12;40R", false),
+            ("\x1b[200~two\rlines\r\x1b[201~", true),
+            ("\x1b[200~two\rlines\r\x1b[201~\r", false),
+            // Kitty.
+            ("\x1b[1092::97u\x1b[1092::97u", true),
+            ("hi\x1b[13u", false),
+            ("hi\x1b[13;2u", true),
+            ("hi\x1b[99;5u", false),
+            ("hi\x1b[1089::99;5u", false),
+            ("\x1b[111;5u\x1b[111;5u\x1b[98;3u\x1b[98;3u", false),
+        ] {
+            assert_eq!(is_there(text), expected, "{text:?}");
+        }
+        let mut draft = Draft::default();
+        draft.see(&Input::Other("\x1b[A\x03"));
+        assert_eq!(draft.said(), Said::Nothing);
+        draft.see(&Input::Other("hi\r"));
+        draft.see(&Input::Other("\x03"));
+        assert_eq!(draft.said(), Said::Sent);
+        // Windows: letters, Enter, Shift+Enter, Ctrl+C, Ctrl+O, Alt+B and one with AltGr.
+        let hi = [(1080, 0), (72, 0x10)];
+        assert!(is_there(&keys(&hi)));
+        assert!(!is_there(&keys(&[hi[0], hi[1], (13, 0)])));
+        assert!(is_there(&keys(&[hi[0], hi[1], (13, 0x10)])));
+        assert!(!is_there(&keys(&[hi[0], hi[1], (3, 8)])));
+        assert!(!is_there(&keys(&[
+            (15, 8),
+            (15, 8),
+            (98, 2),
+            (98, 2),
+            (0, 0)
+        ])));
+        assert!(is_there(&keys(&[(8364, 9), (8364, 9)])));
     }
 
     #[test]

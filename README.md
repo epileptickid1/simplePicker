@@ -30,6 +30,8 @@ Close simplePicker before updating it this way: Windows does not replace a progr
 | `Enter` | resume the session, or return to its chat if it is open here |
 | `Alt+1` … `Alt+9`, `Alt+0` | go to the open chat with this number, from the list or from another chat |
 | `` Alt+` `` or `F12` | from a chat to the list, from the list to the last chat |
+| `Ctrl+W` | close the selected chat, its session stays |
+| `Ctrl+1` … `Ctrl+9`, `Ctrl+0` | give the selected chat this number, the chat that has it gets the other one |
 | `Shift+Enter` | new chat: type a folder, choose the agent with `↑` `↓`, `Ctrl+Backspace` goes to the parent folder |
 | `Delete` | delete the session, after a question |
 | `←` `→` | filter by status |
@@ -46,7 +48,9 @@ The keys with `Alt` are found by their place on the keyboard, so they work in an
 
 A chat has the whole screen. In a chat all keys belong to the agent, except for those with `Alt` above and `F12`.
 
-Each open chat gets the first free number and keeps it until its agent ends. The number is in front of its circle in the list. After the tenth chat there is a `+` instead, and only the list leads to it.
+Each open chat gets the first free number and keeps it until its agent ends. The number is in front of its circle in the list. After the tenth chat there is a `+` instead, and only the list leads to it. Windows Terminal keeps `Ctrl+0` for itself, so to get the number `0` let the chat that has it change places with another one.
+
+A chat that is hidden and idle for 30 minutes is closed and its number is free again, `Enter` on the session goes on with it. It stays open while its agent works or waits for you, while a command still runs in the background, while something is planned (`/loop` in Claude Code), and while there is a message in it that you have not sent.
 
 When you close simplePicker, chats that are working finish that in the background and are closed then, the others are closed at once. A chat that waits for your answer is closed too. Nothing is lost: you can resume all of them later.
 

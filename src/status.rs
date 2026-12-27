@@ -622,51 +622,87 @@ fn started(process: u32) -> io::Result<SystemTime> {
 
 /// When the oldest of the running programs whose names begin like this was started.
 fn oldest(name: &str) -> Option<SystemTime> {
-    const TH32CS_SNAPPROCESS: u32 = 2;
     let is_wanted = |process: &Process| {
         let mut start = process.name.iter().zip(name.bytes());
         let is_same =
             |(&a, b): (&u16, u8)| u8::try_from(a).is_ok_and(|a| a.eq_ignore_ascii_case(&b));
         start.all(is_same)
     };
+    let times = processes().into_iter().filter(is_wanted);
+    times.filter_map(|process| started(process.id).ok()).min()
+}
+
+/// Whether an agent has started a program that still runs, for example a server for you. What it
+/// has started within `its_start` does not count, those are its own helpers.
+pub fn has_commands(agent: u32, its_start: Duration) -> bool {
+    let Ok(start) = started(agent) else {
+        return false;
+    };
+    let all = processes();
+    let mut family = vec![(agent, start)];
+    let mut n = 0;
+    while let Some(&(parent, since)) = family.get(n) {
+        for process in all.iter().filter(|process| process.parent == parent) {
+            // An older one had another parent with the same number.
+            if let Ok(time) = started(process.id)
+                && time >= since
+                && process.id != parent
+            {
+                if time > start + its_start {
+                    return true;
+                }
+                family.push((process.id, time));
+            }
+        }
+        n += 1;
+    }
+    false
+}
+
+/// All programs that are running.
+fn processes() -> Vec<Process> {
+    const TH32CS_SNAPPROCESS: u32 = 2;
     let mut process = Process {
         size: size_of::<Process>() as u32,
         _uses: 0,
         id: 0,
         _heap: 0,
-        _others: [0; 5],
+        _module: 0,
+        _threads: 0,
+        parent: 0,
+        _others: [0; 2],
         name: [0; 260],
     };
-    let mut oldest = None;
+    let mut found = Vec::new();
     // SAFETY: the new handle belongs to nobody else. `process` has the layout of PROCESSENTRY32W
     // and tells its size.
     unsafe {
         let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if all as isize == -1 {
-            return None;
+            return found;
         }
         let all = OwnedHandle::from_raw_handle(all);
         let mut is_there = Process32FirstW(all.as_raw_handle(), &mut process) != 0;
         while is_there {
-            if is_wanted(&process)
-                && let Ok(time) = started(process.id)
-            {
-                oldest = Some(oldest.map_or(time, |oldest: SystemTime| oldest.min(time)));
-            }
+            found.push(process);
             is_there = Process32NextW(all.as_raw_handle(), &mut process) != 0;
         }
     }
-    oldest
+    found
 }
 
 /// `PROCESSENTRY32W`.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Process {
     size: u32,
     _uses: u32,
     id: u32,
     _heap: usize,
-    _others: [u32; 5],
+    _module: u32,
+    _threads: u32,
+    parent: u32,
+    _others: [u32; 2],
     name: [u16; 260],
 }
 
@@ -957,6 +993,32 @@ mod tests {
         // The same tests may run twice at the same time.
         assert!(oldest(&me.to_uppercase()).unwrap() <= time);
         assert_eq!(oldest("no such program"), None);
+    }
+
+    #[test]
+    fn finds_what_an_agent_has_started() {
+        let me = std::process::id();
+        let mut shell = Command::new("cmd")
+            .args(["/c", "ping -n 60 127.0.0.1 & rem"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        // The program of the shell belongs to the agent too.
+        while !has_commands(shell.id(), Duration::ZERO) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+        }
+        assert!(has_commands(me, Duration::ZERO));
+        let hour = Duration::from_secs(3600);
+        assert!(!has_commands(shell.id(), hour) && !has_commands(me, hour));
+        let ping = processes().into_iter().find(|p| p.parent == shell.id());
+        let ping = ping.unwrap().id;
+        for id in [ping, shell.id()] {
+            let mut kill = Command::new("taskkill");
+            kill.args(["/f", "/pid", &id.to_string()]).output().unwrap();
+        }
+        shell.wait().unwrap();
+        assert!(!has_commands(shell.id(), Duration::ZERO));
     }
 
     #[test]

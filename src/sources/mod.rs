@@ -83,6 +83,16 @@ pub fn load(session: &Session) -> Details {
     }
 }
 
+/// Whether the agent will go on with this session by itself, although it says that it has nothing to
+/// do. That ends together with its program.
+pub fn is_waiting(session: &Session) -> bool {
+    match session.agent {
+        Agent::Claude => claude::is_waiting(session),
+        Agent::Codex => codex::is_waiting(session),
+        _ => false,
+    }
+}
+
 /// The files and folders of a session, to delete them. The first one is the most likely to be
 /// in use. An error is a message for you.
 pub fn files(session: &Session, roots: &Roots) -> Result<Vec<PathBuf>, String> {

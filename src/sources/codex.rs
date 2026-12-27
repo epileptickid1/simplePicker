@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use super::memory::{Found, Known};
 use super::{HEAD_LINES, Lines};
+use crate::kernels;
 use crate::session::{Agent, Details, Log, Session};
 
 /// A log file, as described by its name.
@@ -205,6 +206,29 @@ pub fn load(session: &Session) -> Details {
     }
 }
 
+/// Whether a command still runs in the background. The server ends it soon after the window.
+pub fn is_waiting(session: &Session) -> bool {
+    let number = |line: &[u8], before: &str| {
+        let start = kernels::find_substr(line, before.as_bytes())? + before.len();
+        let digits = line[start..].iter().take_while(|b| b.is_ascii_digit());
+        Some(digits.copied().collect::<Vec<_>>())
+    };
+    let mut running = Vec::new();
+    for log in session.logs.iter().filter(|log| log.until.is_none()) {
+        let Ok(mut lines) = Lines::open(&log.path) else {
+            continue;
+        };
+        while let Some(line) = lines.next_line() {
+            if super::contains(line, r#""function_call_output""#) {
+                running.extend(number(line, "Process running with session ID "));
+            } else if let Some(ended) = number(line, r#""process_id":""#) {
+                running.retain(|command| *command != ended);
+            }
+        }
+    }
+    !running.is_empty()
+}
+
 /// All logs of a session, also those from before a revert, and then those of its subagents:
 /// `codex delete` removes the same. Other sessions can go on from them.
 pub fn files(root: &Path, id: &str) -> Vec<PathBuf> {
@@ -364,6 +388,42 @@ mod tests {
                 fs::copy(&path, to.join(name)).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn knows_whether_a_command_still_runs() {
+        let dir = TempDir::new("codex-waiting");
+        let log = dir.0.join("rollout-1.jsonl");
+        let session = Session {
+            agent: Agent::Codex,
+            id: "1".to_owned(),
+            title: String::new(),
+            cwd: PathBuf::new(),
+            branch: None,
+            updated: std::time::SystemTime::now(),
+            logs: vec![Log {
+                path: log.clone(),
+                until: None,
+            }],
+        };
+        let running = |id: &str| {
+            let output =
+                format!("Wall time: 1 seconds\nProcess running with session ID {id}\nOutput:");
+            json!({"payload": {"type": "function_call_output", "output": output}}).to_string()
+        };
+        let ended = |id: &str| {
+            let item = json!({"type": "CommandExecution", "process_id": id});
+            json!({"payload": {"type": "item_completed", "item": item}}).to_string()
+        };
+        let said = json!({"payload": {"text": "Process running with session ID 7"}}).to_string();
+        let is_waiting = |lines: &[String]| {
+            fs::write(&log, lines.join("\n")).unwrap();
+            super::is_waiting(&session)
+        };
+        assert!(!is_waiting(&[]) && !is_waiting(&[said]));
+        assert!(is_waiting(&[running("14")]));
+        assert!(!is_waiting(&[running("14"), running("14"), ended("14")]));
+        assert!(is_waiting(&[running("14"), running("145"), ended("14")]));
     }
 
     #[test]

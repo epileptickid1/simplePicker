@@ -31,9 +31,9 @@ use crate::session::{Agent, Log, Session, Status, comparable};
 use crate::sources::memory::{Found, Memory};
 use crate::sources::{self, Roots};
 use crate::status::{self, Open, Report};
-use crate::terminal::{Held, HotKey, Input, Key, hot_key, modifiers};
+use crate::terminal::{Held, HotKey, Input, Key, Said, hot_key, modifiers};
 use crate::theme::{self, Theme};
-use crate::{console, launch, search, trash};
+use crate::{console, launch, search, slide, trash};
 
 const TABS: [(&str, Option<Status>); 5] = [
     ("All", None),
@@ -123,6 +123,12 @@ pub fn run(roots: Roots) -> io::Result<()> {
             // While a chat has the terminal, nobody sees the list.
             drop((following, watching));
             let stage = Stage::new(&bell);
+            if let Choice::Open(key) | Choice::Switch(key) = choice {
+                // What the agent draws has to wait until the list is away.
+                let _screen = io::stdout().lock();
+                app.show(key)?;
+                slide::away(terminal.backend_mut())?;
+            }
             // What is pressed right after the Enter that opens a chat is not for the agent.
             let mut quiet = Some(Quiet::new(app.enter_is_down, Instant::now()));
             let mut next = match choice {
@@ -140,8 +146,14 @@ pub fn run(roots: Roots) -> io::Result<()> {
                 next = app.on_screen(key, quiet.take(), &news, &bell)?;
             }
             app.came_back();
-            drop(stage);
+            stage.give_back_keys();
             app.leave_out(&bell.take()?);
+            if mem::take(&mut app.slides) {
+                let mut list = Buffer::empty(terminal.size()?.into());
+                app.draw(&mut list);
+                slide::back(terminal.backend_mut(), &list, || bell.is_pressed())?;
+            }
+            drop(stage);
             execute!(io::stdout(), ResetColor, EnterAlternateScreen)?;
             terminal.clear()?;
             terminal.draw(|frame| app.draw(frame.buffer_mut()))?;
@@ -399,6 +411,8 @@ enum Meaning<'a> {
 enum Wish {
     Open,
     Delete,
+    /// Only the chat, its session stays.
+    Close,
 }
 
 /// The line in which a new chat is prepared. It takes the place of the search.
@@ -466,6 +480,8 @@ struct App {
     last_chat: Option<usize>,
     /// When the last chat left the screen for the list.
     left: Option<Instant>,
+    /// It is still there for the terminal, and the list can push it away.
+    slides: bool,
     held: Held,
     /// The Codex sessions that were open only here, after they were closed, and when it was.
     closed: HashMap<String, Instant>,
@@ -506,6 +522,7 @@ impl App {
             opened: 0,
             last_chat: None,
             left: None,
+            slides: false,
             held: Held::default(),
             closed: HashMap::new(),
             ended: Vec::new(),
@@ -566,8 +583,15 @@ impl App {
 
     /// What a hot key does in the list. `None` if this is another key.
     fn hot_key(&mut self, record: Record) -> Option<Action> {
+        const CTRL: u32 = 0xc;
+        const OTHERS: u32 = 0x13;
         let (place, (alt, others)) = (record.place.into(), modifiers(record.state));
         if record.key()? {
+            let is_ctrl = record.state & CTRL != 0 && record.state & OTHERS == 0;
+            if let (true, Some(HotKey::Chat(number))) = (is_ctrl, hot_key(place, true, false)) {
+                self.give_number(number);
+                return Some(Action::Stay);
+            }
             let key = hot_key(place, alt, others)?;
             let is_new = self.held.press(place, Instant::now());
             let chat = is_new.then(|| self.chat_for(key)).flatten();
@@ -654,6 +678,35 @@ impl App {
         }
     }
 
+    /// The selected chat gets this number. The one that has had it gets the number of this one.
+    fn give_number(&mut self, number: u8) {
+        (self.message, self.asked) = (None, None);
+        let id = self.current().map(Item::id);
+        let is_it = |chat: &Chat| Some((chat.agent, chat.id.clone())) == id;
+        let Some(n) = self.chats.iter().position(is_it) else {
+            let reason = "Only open chats have numbers. Enter opens this one.";
+            self.message = Some(reason.to_owned());
+            return;
+        };
+        let mut chats = self.chats.iter();
+        let last = chats.position(|chat| chat.number == Some(number));
+        let own = self.chats[n].number;
+        if let Some(last) = last {
+            self.chats[last].number = own;
+        }
+        self.chats[n].number = Some(number);
+        self.number_chats();
+    }
+
+    /// Calls a chat to the screen before `on_screen`, if it is still there.
+    fn show(&mut self, key: usize) -> io::Result<()> {
+        let mut chats = self.chats.iter_mut();
+        if let Some(chat) = chats.find(|chat| chat.key == key) {
+            chat.show(terminal::size()?);
+        }
+        Ok(())
+    }
+
     /// Gives the terminal to a chat until it ends or you leave it. Returns the chat that you have
     /// chosen instead of the list.
     fn on_screen(
@@ -695,12 +748,16 @@ impl App {
             let mut parts = chat::parts(&text);
             while let Some(part) = parts.next() {
                 match self.meaning(&part, key, &mut quiet, now) {
-                    Meaning::Agent(text) => input.push(text),
+                    Meaning::Agent(text) => {
+                        self.chats[n].draft.see(&part);
+                        input.push(text);
+                    }
                     Meaning::Nothing => {}
                     Meaning::Leave(next) => {
                         self.let_go(parts);
                         self.chats[n].type_in(&input);
                         self.chats[n].hide(bell)?;
+                        self.slides = next.is_none() && self.chats[n].is_alternate();
                         return Ok(next);
                     }
                 }
@@ -889,9 +946,9 @@ impl App {
         if agent == Agent::Codex {
             self.closed.insert(id.to_owned(), Instant::now());
         }
-        // The last report still has it. But its work may go on without a window.
+        // The last report still has it. But Codex may go on working without a window.
         if let Some((_, report)) = self.reports.get_mut(&agent)
-            && report.status(id) == Some(Status::Ready)
+            && (agent != Agent::Codex || report.status(id) == Some(Status::Ready))
         {
             report.open.remove(id);
         }
@@ -929,8 +986,8 @@ impl App {
             Some(((chat.is_new, start), chat))
         });
         if let Some((_, chat)) = chats.max_by_key(|(key, _)| *key) {
-            let last = mem::replace(&mut chat.id, session.id.clone());
-            chat.is_new = false;
+            let last = chat.id.clone();
+            chat.set_session(&session.id);
             if mem::replace(&mut chat.is_only_here, true) {
                 self.close(agent, &last);
             }
@@ -1127,10 +1184,12 @@ impl App {
                 return match asked {
                     Some((Wish::Delete, id)) => self.delete(Some(&id)),
                     Some((Wish::Open, id)) => self.open(Some(id)),
+                    Some((Wish::Close, id)) => self.end_chat(Some(id)),
                     None => self.open(None),
                 };
             }
             (KeyCode::Delete, _) => return self.delete(None),
+            (_, Some('w')) => return self.end_chat(None),
             (KeyCode::Up, _) | (_, Some('p')) => self.select(self.selected.saturating_sub(1)),
             (KeyCode::Down, _) | (_, Some('n')) => self.select(self.selected + 1),
             (KeyCode::PageUp, _) => self.select(self.selected.saturating_sub(PAGE)),
@@ -1239,7 +1298,7 @@ impl App {
             return Action::Stay;
         }
         if self.chat(&id).is_some() {
-            let reason = "This session is open here. Close it before deleting it.";
+            let reason = "This session is open here. Close it with Ctrl+W before deleting it.";
             self.message = Some(reason.to_owned());
             return Action::Stay;
         }
@@ -1420,7 +1479,39 @@ impl App {
         match wish {
             Wish::Open => self.open(None),
             Wish::Delete => self.delete(None),
+            Wish::Close => self.end_chat(None),
         }
+    }
+
+    /// Closes the selected chat. If something would be lost, it asks before that.
+    fn end_chat(&mut self, asked: Option<Id>) -> Action {
+        let Some(item) = self.current() else {
+            return Action::Stay;
+        };
+        let (id, status) = (item.id(), self.status(&item.session));
+        let is_it = |chat: &Chat| chat.agent == id.0 && chat.id == id.1;
+        let Some(n) = self.chats.iter().position(is_it) else {
+            self.message = Some("This session is not open here.".to_owned());
+            return Action::Stay;
+        };
+        self.checking = !self.heard(id.0);
+        let question = match status {
+            _ if self.checking => "Checking what the agent is doing…",
+            Some(Status::Working) => "The agent is still working in this chat.",
+            Some(Status::NeedsYou) => "The agent is waiting for you in this chat.",
+            _ if self.chats[n].draft.said() == Said::Unsent => {
+                "You have not sent what you typed in this chat."
+            }
+            _ => "",
+        };
+        if question.is_empty() || asked.as_ref() == Some(&id) {
+            self.chats[n].close();
+        } else {
+            let answers = "Enter: close it anyway   Esc: cancel";
+            self.message = Some(format!("{question}\n{answers}"));
+            self.asked = Some((Wish::Close, id));
+        }
+        Action::Stay
     }
 
     fn draw(&mut self, buf: &mut Buffer) {
@@ -1750,18 +1841,23 @@ impl App {
         } else {
             "group: none"
         };
+        let chat = self.current().and_then(|item| self.chat(&item.id()));
+        let (enter, [first, second]) = match chat {
+            Some(_) => ("return", [("^W", "close"), ("^1…^9", "set number")]),
+            None => ("resume", [("Shift+Enter", "new chat"), ("Del", "delete")]),
+        };
         vec![
             keys(&[
                 ("↑↓", "move"),
-                ("Enter", "resume"),
+                ("Enter", enter),
                 ("Tab", "scope"),
                 ("Shift+Tab", "agent"),
                 ("Esc", esc),
                 ("Alt+`", "list ↔ chat"),
             ]),
             keys(&[
-                ("Shift+Enter", "new chat"),
-                ("Del", "delete"),
+                first,
+                second,
                 ("←→", "status"),
                 ("^G", group),
                 ("^T", &format!("theme: {}", theme.name)),
@@ -2009,6 +2105,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::hold::Message;
     use crate::sources::{TempDir, fixture};
     use crate::theme::THEMES;
 
@@ -2817,6 +2914,137 @@ mod tests {
         end(&mut app, 5, "");
         app.came_back();
         assert_eq!(selected(&app), "chat5");
+    }
+
+    /// The first chat with this agent, its session has this status. Returns what comes from there.
+    fn chat_with(app: &mut App, status: Status) -> io::PipeReader {
+        let (from_here, orders) = io::pipe().unwrap();
+        let new = New {
+            agent: Agent::Agy,
+            id: Some("one-0".to_owned()),
+            command: launch::new_chat(Path::new("agent"), Path::new("folder")),
+            is_only_here: true,
+        };
+        let orders = std::os::windows::io::OwnedHandle::from(orders);
+        app.add_chat(Chat::new(7, new, orders.into()));
+        app.came_back();
+        let open = Open {
+            status: Some(status),
+            ..Open::default()
+        };
+        let report = Report {
+            answered: true,
+            open: HashMap::from([("one-0".to_owned(), open)]),
+        };
+        hear(app, News::Statuses(app.round, Agent::Agy, report));
+        from_here
+    }
+
+    #[test]
+    fn closes_a_chat() {
+        let is_closed = |app: &mut App, orders: &mut io::PipeReader| {
+            app.chats.clear();
+            matches!(Message::receive(orders), Ok(Message::Close))
+        };
+        for (status, question) in [
+            (Status::Ready, ""),
+            (Status::Working, "still working"),
+            (Status::NeedsYou, "waiting for you"),
+        ] {
+            let new = || app(vec![item(Agent::Agy, GONE, 1, "one", &[])]);
+            let mut app = new();
+            let mut orders = chat_with(&mut app, status);
+            ctrl(&mut app, 'ц');
+            if !question.is_empty() {
+                let message = app.message.clone().unwrap();
+                assert!(message.contains(question), "{message}");
+                press(&mut app, KeyCode::Esc);
+                assert!(app.message.is_none());
+                ctrl(&mut app, 'w');
+                press(&mut app, KeyCode::Enter);
+            }
+            assert!(app.message.is_none());
+            assert!(is_closed(&mut app, &mut orders), "{status:?}");
+
+            let mut app = new();
+            let mut orders = chat_with(&mut app, status);
+            ctrl(&mut app, 'w');
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(is_closed(&mut app, &mut orders), question.is_empty());
+        }
+        // Something is typed in it.
+        let mut app = app(vec![item(Agent::Agy, GONE, 1, "one", &[])]);
+        let mut orders = chat_with(&mut app, Status::Ready);
+        app.chats[0].draft.see(&Input::Other("not sent"));
+        ctrl(&mut app, 'w');
+        assert!(app.message.as_ref().unwrap().contains("have not sent"));
+        assert!(!is_closed(&mut app, &mut orders));
+        // There is no chat any more.
+        ctrl(&mut app, 'w');
+        assert_eq!(
+            app.message.as_deref(),
+            Some("This session is not open here.")
+        );
+    }
+
+    #[test]
+    fn closes_a_chat_when_the_agent_has_answered() {
+        for (status, is_closed) in [(Status::Ready, true), (Status::Working, false)] {
+            let mut app = app(vec![item(Agent::Agy, GONE, 1, "one", &[])]);
+            let mut orders = chat_with(&mut app, status);
+            let (_, report) = app.reports.remove(&Agent::Agy).unwrap();
+            app.round += 1;
+            ctrl(&mut app, 'w');
+            assert!(app.message.as_ref().unwrap().starts_with("Checking"));
+            let report = News::Statuses(app.round, Agent::Agy, report);
+            hear(&mut app, report);
+            assert!(matches!(app.go_on(), Action::Stay));
+            assert_eq!(app.message.is_none(), is_closed);
+            app.chats.clear();
+            assert_eq!(Message::receive(&mut orders).is_ok(), is_closed);
+        }
+    }
+
+    #[test]
+    fn gives_numbers_to_chats() {
+        let titles: Vec<_> = (0..12).map(|n| format!("chat{n}")).collect();
+        let new = |title: &String| item(Agent::Agy, GONE, 1, title, &[]);
+        let mut app = app(titles.iter().map(new).collect());
+        let select = |app: &mut App, title: &str| {
+            let mut shown = app.shown.iter();
+            let place = shown.position(|&i| app.items[i].session.title == title);
+            app.selected = place.unwrap();
+        };
+        let give = |app: &mut App, title: &str, place: u16| {
+            select(app, title);
+            let action = app.hot_key(Record::of_key(49, place, 0, 8, true));
+            assert!(matches!(action, Some(Action::Stay)));
+        };
+        for title in &titles[..11] {
+            select(&mut app, title);
+            open(&mut app);
+        }
+        let numbers = |app: &App| -> Vec<_> { app.chats.iter().map(|chat| chat.number).collect() };
+        // They change places, also with one that has no number.
+        give(&mut app, "chat0", 4);
+        assert_eq!(numbers(&app)[..3], [Some(3), Some(2), Some(1)]);
+        give(&mut app, "chat10", 11);
+        assert_eq!(numbers(&app)[9..], [None, Some(10)]);
+        give(&mut app, "chat10", 11);
+        assert_eq!(numbers(&app)[9..], [None, Some(10)]);
+        // Nobody has this number, and the one that is left goes to the next chat.
+        end(&mut app, 9, "");
+        end(&mut app, 4, "");
+        give(&mut app, "chat0", 6);
+        assert_eq!(numbers(&app)[..3], [Some(5), Some(2), Some(1)]);
+        give(&mut app, "chat11", 2);
+        assert!(app.message.take().unwrap().starts_with("Only open chats"));
+        // With other keys it means something else.
+        for state in [0, 2, 8 | 0x10, 1 | 8] {
+            let key = Record::of_key(49, 12, 0, state, true);
+            assert!(app.hot_key(key).is_none());
+        }
+        assert_eq!(numbers(&app)[..3], [Some(5), Some(2), Some(1)]);
     }
 
     #[test]
@@ -3891,6 +4119,7 @@ mod tests {
                 place: 0,
                 is_enter,
                 is_down,
+                letter: None,
             };
             quiet.see(key, at(ms));
         };

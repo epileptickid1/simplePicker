@@ -188,6 +188,7 @@ impl Console {
             drop(OwnedHandle::from_raw_handle(started[1] as RawHandle));
             Ok(Program {
                 process: OwnedHandle::from_raw_handle(started[0] as RawHandle),
+                id: started[2] as u32,
             })
         }
     }
@@ -205,6 +206,8 @@ impl Drop for Console {
 /// A program in a console of its own.
 pub struct Program {
     process: OwnedHandle,
+    /// The number of the process.
+    pub id: u32,
 }
 
 impl Program {

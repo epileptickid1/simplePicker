@@ -15,7 +15,7 @@ use crate::console::Size;
 use crate::hold::{self, Message};
 use crate::launch;
 use crate::session::{Agent, Session, comparable};
-use crate::terminal::{self, DRAWN, Input, RESET};
+use crate::terminal::{self, DRAWN, Draft, Input, RESET};
 
 /// How much goes to an agent at once: its console reads 4 KB.
 const PIECE: usize = 4000;
@@ -49,8 +49,17 @@ pub struct Chat {
     /// The process of its console, see `console::host`.
     pub host: Option<u32>,
     pub visits: Visits,
+    /// See `Draft`.
+    pub draft: Draft,
     orders: File,
-    is_shown: Arc<AtomicBool>,
+    screen: Arc<Screen>,
+}
+
+/// What the thread that listens to a holder knows.
+struct Screen {
+    is_shown: AtomicBool,
+    /// Whether the agent has drawn on the alternate screen when its chat was hidden.
+    is_alternate: AtomicBool,
 }
 
 /// Where and when you could have started sessions in a chat.
@@ -118,8 +127,8 @@ impl Chat {
             .zip(holder.stdout)
             .ok_or(io::ErrorKind::BrokenPipe)?;
         let chat = Self::new(key, new, OwnedHandle::from(orders).into());
-        let is_shown = chat.is_shown.clone();
-        thread::spawn(move || listen(OwnedHandle::from(news).into(), &is_shown, tell));
+        let screen = chat.screen.clone();
+        thread::spawn(move || listen(OwnedHandle::from(news).into(), &screen, tell));
         Ok(chat)
     }
 
@@ -142,13 +151,21 @@ impl Chat {
             is_only_here: new.is_only_here,
             host: None,
             visits,
+            draft: Draft::default(),
             orders,
-            is_shown: Arc::new(AtomicBool::new(true)),
+            screen: Arc::new(Screen {
+                is_shown: AtomicBool::new(true),
+                is_alternate: AtomicBool::new(false),
+            }),
         }
     }
 
     pub fn is_shown(&self) -> bool {
-        self.is_shown.load(Ordering::Acquire)
+        self.screen.is_shown.load(Ordering::Acquire)
+    }
+
+    pub fn is_alternate(&self) -> bool {
+        self.screen.is_alternate.load(Ordering::Acquire)
     }
 
     /// This fails only when the chat has ended, and that is told separately.
@@ -158,7 +175,7 @@ impl Chat {
 
     pub fn show(&mut self, size: Size) {
         self.visits.start();
-        self.is_shown.store(true, Ordering::Release);
+        self.screen.is_shown.store(true, Ordering::Release);
         self.order(Message::Show(size));
     }
 
@@ -169,16 +186,28 @@ impl Chat {
     /// After this nothing of the chat gets to the screen.
     pub fn hide(&mut self, bell: &Bell) -> io::Result<()> {
         self.visits.end();
-        self.order(Message::Hide);
+        self.order(Message::Hide(self.draft.said()));
         let end = Instant::now() + PATIENCE;
         while self.is_shown() {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                self.is_shown.store(false, Ordering::Release);
+                self.screen.is_shown.store(false, Ordering::Release);
             }
             bell.wait_for_news(left)?;
         }
         Ok(())
+    }
+
+    /// The agent does not tell what session it has, but this one has just appeared.
+    pub fn set_session(&mut self, id: &str) {
+        id.clone_into(&mut self.id);
+        self.is_new = false;
+        self.order(Message::Session(id.to_owned()));
+    }
+
+    /// Ends the agent, whatever it is doing.
+    pub fn close(&mut self) {
+        self.order(Message::Close);
     }
 
     /// Passes on what has come from the terminal, only whole sequences.
@@ -201,17 +230,18 @@ impl Chat {
 }
 
 /// Shows what the agent draws until it ends.
-fn listen(mut news: PipeReader, is_shown: &AtomicBool, tell: impl Fn(Event)) {
-    let hidden = || is_shown.store(false, Ordering::Release);
+fn listen(mut news: PipeReader, screen: &Screen, tell: impl Fn(Event)) {
+    let hidden = || screen.is_shown.store(false, Ordering::Release);
     loop {
         match Message::receive(&mut news) {
             Ok(Message::Picture(picture)) => {
-                if is_shown.load(Ordering::Acquire) {
+                if screen.is_shown.load(Ordering::Acquire) {
                     write(&picture);
                 }
             }
             Ok(Message::Started(host)) => tell(Event::Started(host)),
-            Ok(Message::Hidden) => {
+            Ok(Message::Hidden(is_alternate)) => {
+                screen.is_alternate.store(is_alternate, Ordering::Release);
                 hidden();
                 tell(Event::Hidden);
             }
@@ -277,6 +307,16 @@ impl Stage {
     /// something. In Windows the old text is not lost, it goes up, to where you can scroll.
     pub fn clear(&self) {
         write(format!("{RESET}\x1b[H\x1b[2J{DRAWN}").as_bytes());
+    }
+}
+
+impl Stage {
+    /// From now on keys are for the list, but the screen is still the one of the chat.
+    pub fn give_back_keys(&self) {
+        let (console, mode) = self.modes[0];
+        if let Some(mode) = mode {
+            set_mode(console, mode);
+        }
     }
 }
 
