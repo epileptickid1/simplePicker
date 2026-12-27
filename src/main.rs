@@ -1,14 +1,19 @@
 mod bell;
+mod chat;
+mod console;
+mod hold;
 mod kernels;
 mod launch;
 mod search;
 mod session;
 mod sources;
 mod status;
+mod terminal;
 mod theme;
 mod trash;
 mod tui;
 
+use std::env;
 use std::process::ExitCode;
 
 use mimalloc::MiMalloc;
@@ -28,6 +33,10 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
+    let mut args = env::args_os().skip(1);
+    if args.next().is_some_and(|first| first == hold::ARGUMENT) {
+        return hold::run(args);
+    }
     if !kernels::supported() {
         return Err("this processor has no AVX2".to_owned());
     }

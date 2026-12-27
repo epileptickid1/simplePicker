@@ -1,5 +1,5 @@
 //! Waits for keys and for the background threads at the same time, so that neither has to wait
-//! for a timer.
+//! for a timer. And takes the keys as the console reports them.
 
 use std::fs::File;
 use std::io;
@@ -36,19 +36,117 @@ impl Bell {
 
     /// Waits until it rings, something is pressed or the time is up.
     pub fn wait(&self, limit: Duration) -> io::Result<()> {
-        const WAIT_FAILED: u32 = u32::MAX;
-        let handles = [self.event.as_raw_handle(), self.keys.as_raw_handle()];
-        // One more: a wait that is cut to whole milliseconds would end too early.
-        let limit = limit.as_millis() as u32 + 1;
-        // SAFETY: the handles are open, and there are as many as it is told.
-        let result =
-            unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, limit) };
-        if result == WAIT_FAILED {
+        wait_for(
+            &[self.event.as_raw_handle(), self.keys.as_raw_handle()],
+            limit,
+        )
+    }
+
+    /// Waits until it rings or the time is up.
+    pub fn wait_for_news(&self, limit: Duration) -> io::Result<()> {
+        wait_for(&[self.event.as_raw_handle()], limit)
+    }
+
+    /// The console that the keys come from.
+    pub fn keys(&self) -> RawHandle {
+        self.keys.as_raw_handle()
+    }
+
+    /// Takes what has happened in the console. Empty if nothing has.
+    pub fn take(&self) -> io::Result<Vec<Record>> {
+        let mut count = 0;
+        // SAFETY: the handle is open and `count` is valid for writing.
+        if unsafe { GetNumberOfConsoleInputEvents(self.keys(), &mut count) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(())
+        let mut records = vec![Record::default(); count as usize];
+        // Otherwise it would wait for the next one.
+        if count > 0 {
+            self.read(ReadConsoleInputW, &mut records)?;
+        }
+        Ok(records)
+    }
+
+    /// The next thing that has happened. It stays there.
+    pub fn peek(&self) -> io::Result<Option<Record>> {
+        let mut record = [Record::default()];
+        let count = self.read(PeekConsoleInputW, &mut record)?;
+        Ok((count > 0).then_some(record[0]))
+    }
+
+    fn read(&self, read: ReadRecords, records: &mut [Record]) -> io::Result<u32> {
+        let (len, mut count) = (records.len() as u32, 0);
+        // SAFETY: `Record` has the layout of INPUT_RECORD, and there is room for as many of them
+        // as it is told.
+        match unsafe { read(self.keys(), records.as_mut_ptr(), len, &mut count) } {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(count),
+        }
     }
 }
+
+fn wait_for(handles: &[RawHandle], limit: Duration) -> io::Result<()> {
+    const WAIT_FAILED: u32 = u32::MAX;
+    // One more: a wait that is cut to whole milliseconds would end too early.
+    let limit = limit.as_millis() as u32 + 1;
+    // SAFETY: the handles are open, and there are as many as it is told.
+    let result =
+        unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, limit) };
+    match result {
+        WAIT_FAILED => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+/// `INPUT_RECORD`. The rest is about a key and has a meaning only if `kind` says so.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Record {
+    kind: u16,
+    _gap: u16,
+    is_down: i32,
+    repeated: u16,
+    pub code: u16,
+    /// The number of the key on the keyboard.
+    pub place: u16,
+    /// A part of UTF-16.
+    pub letter: u16,
+    pub state: u32,
+}
+
+impl Record {
+    #[cfg(test)]
+    pub fn of_key(code: u16, place: u16, letter: u16, state: u32, is_down: bool) -> Self {
+        Self {
+            kind: 1,
+            _gap: 0,
+            is_down: is_down.into(),
+            repeated: 1,
+            code,
+            place,
+            letter,
+            state,
+        }
+    }
+
+    /// Whether it is about a key, and then whether that is down.
+    pub fn key(&self) -> Option<bool> {
+        (self.kind == 1).then_some(self.is_down != 0)
+    }
+
+    /// Whether it is a letter that the terminal has sent, without a key: from a text that is
+    /// pasted or from an answer.
+    pub fn is_sent(&self) -> bool {
+        self.kind == 1 && self.code == 0
+    }
+
+    /// Whether the window has got another size.
+    pub fn is_size(&self) -> bool {
+        self.kind == 4
+    }
+}
+
+type ReadRecords = unsafe extern "system" fn(RawHandle, *mut Record, u32, *mut u32) -> i32;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -59,6 +157,19 @@ unsafe extern "system" {
         name: *const u16,
     ) -> RawHandle;
     fn SetEvent(event: RawHandle) -> i32;
+    fn GetNumberOfConsoleInputEvents(console: RawHandle, count: *mut u32) -> i32;
+    fn ReadConsoleInputW(
+        console: RawHandle,
+        records: *mut Record,
+        len: u32,
+        count: *mut u32,
+    ) -> i32;
+    fn PeekConsoleInputW(
+        console: RawHandle,
+        records: *mut Record,
+        len: u32,
+        count: *mut u32,
+    ) -> i32;
     fn WaitForMultipleObjects(
         count: u32,
         handles: *const RawHandle,

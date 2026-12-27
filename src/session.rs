@@ -1,6 +1,6 @@
 //! One session model for all agents.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -93,4 +93,11 @@ pub struct Details {
     pub title: Option<String>,
     pub cwd: Option<PathBuf>,
     pub updated: Option<SystemTime>,
+}
+
+/// A folder in a form that can be compared: Windows does not distinguish letter case and slashes
+/// in paths.
+pub fn comparable(folder: &Path) -> String {
+    let folder = folder.to_string_lossy().replace('/', "\\");
+    folder.trim_end_matches('\\').to_lowercase()
 }

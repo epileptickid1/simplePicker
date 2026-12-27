@@ -222,7 +222,7 @@ impl Theme {
     }
 }
 
-/// Where the name of the theme is kept. It is the only file of simplePicker itself.
+/// Where the name of the theme is kept.
 pub fn file() -> Option<PathBuf> {
     let settings = match env::var_os("APPDATA") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),

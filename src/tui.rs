@@ -10,7 +10,6 @@ use std::mem;
 use std::ops::Range;
 use std::panic;
 use std::path::{self, Path, PathBuf};
-use std::process::Command;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -18,23 +17,23 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::DefaultTerminal;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::cursor::MoveTo;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::crossterm::execute;
-use ratatui::crossterm::style::ResetColor;
-use ratatui::crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen};
+use ratatui::crossterm::terminal::{self, EndSynchronizedUpdate, EnterAlternateScreen};
+use ratatui::crossterm::{execute, style::ResetColor};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
-use crate::bell::Bell;
-use crate::session::{Agent, Log, Session, Status};
+use crate::bell::{Bell, Record};
+use crate::chat::{self, Chat, New, Stage, Typed, Visits};
+use crate::session::{Agent, Log, Session, Status, comparable};
 use crate::sources::memory::{Found, Memory};
 use crate::sources::{self, Roots};
 use crate::status::{self, Open, Report};
+use crate::terminal::{Held, HotKey, Input, Key, hot_key, modifiers};
 use crate::theme::{self, Theme};
-use crate::{launch, search, trash};
+use crate::{console, launch, search, trash};
 
 const TABS: [(&str, Option<Status>); 5] = [
     ("All", None),
@@ -71,13 +70,17 @@ const REST: u32 = 200;
 /// Sessions that were active within this time do not change places.
 const CALM: Duration = Duration::from_secs(5 * 60);
 
-/// An agent starts when nothing has been pressed for this long: the second of two quick Enters
-/// is not for the agent.
+/// After an Enter that opens a chat, the agent gets keys when nothing has been pressed for this
+/// long: the second of two quick Enters is not for it.
 const QUIET: Duration = Duration::from_millis(300);
 /// But it does not wait longer than this.
 const QUIET_AT_MOST: Duration = Duration::from_secs(1);
+/// The parts of an escape sequence come together. After this long, what has come is all of it.
+const AT_ONCE: Duration = Duration::from_millis(50);
+/// This many chats have a number, one for each digit.
+const NUMBERS: u8 = 10;
 
-/// Shows the picker and runs the chosen sessions until you leave it.
+/// Shows the picker and the chats that are chosen until you leave it.
 /// The terminal is back to normal afterwards.
 pub fn run(roots: Roots) -> io::Result<()> {
     let here = env::current_dir()?;
@@ -114,27 +117,35 @@ pub fn run(roots: Roots) -> io::Result<()> {
             app.round += 1;
             let following = follow(&roots, &memory, &tell);
             let watching = watch(&roots, app.round, &tell);
-            let command = app.run(&mut terminal, &news, &bell)?;
-            // While an agent has the terminal, nobody sees the list.
-            drop((following, watching));
-            let Some(command) = command else {
+            let Some(choice) = app.run(&mut terminal, &news, &bell)? else {
                 return Ok(());
             };
-            wait_for_quiet(app.enter_is_down)?;
-            terminal.show_cursor()?;
-            ratatui::try_restore()?;
-            // Otherwise the last agent stays visible until this one draws something. In Windows
-            // the old text is not lost: it goes up, to where you can scroll.
-            execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))?;
-            app.message = launch::run(command).err();
+            // While a chat has the terminal, nobody sees the list.
+            drop((following, watching));
+            let stage = Stage::new(&bell);
+            // What is pressed right after the Enter that opens a chat is not for the agent.
+            let mut quiet = Some(Quiet::new(app.enter_is_down, Instant::now()));
+            let mut next = match choice {
+                Choice::New(new) => {
+                    stage.clear();
+                    app.begin(*new, &tell)?
+                }
+                Choice::Open(key) => Some(key),
+                Choice::Switch(key) => {
+                    quiet = None;
+                    Some(key)
+                }
+            };
+            while let Some(key) = next {
+                next = app.on_screen(key, quiet.take(), &news, &bell)?;
+            }
             app.came_back();
-            terminal::enable_raw_mode()?;
+            drop(stage);
+            app.leave_out(&bell.take()?);
             execute!(io::stdout(), ResetColor, EnterAlternateScreen)?;
             terminal.clear()?;
-            // Keys pressed for the agent must not get into the search.
-            while event::poll(Duration::ZERO)? {
-                event::read()?;
-            }
+            terminal.draw(|frame| app.draw(frame.buffer_mut()))?;
+            execute!(io::stdout(), EndSynchronizedUpdate)?;
         }
     });
     // Nothing more can be done if this fails.
@@ -142,17 +153,7 @@ pub fn run(roots: Roots) -> io::Result<()> {
     result
 }
 
-/// Takes the keys that are pressed right after the Enter that opens a session.
-fn wait_for_quiet(enter_is_down: bool) -> io::Result<()> {
-    let mut quiet = Quiet::new(enter_is_down, Instant::now());
-    while event::poll(quiet.left(Instant::now()))? {
-        if let Event::Key(key) = event::read()? {
-            quiet.see(key, Instant::now());
-        }
-    }
-    Ok(())
-}
-
+/// Finds out when the keys that are pressed right after an Enter are over.
 struct Quiet {
     enter_is_down: bool,
     last_key: Instant,
@@ -168,24 +169,21 @@ impl Quiet {
         }
     }
 
-    fn see(&mut self, key: KeyEvent, now: Instant) {
-        let is_down = key.kind != KeyEventKind::Release;
-        if key.code == KeyCode::Enter {
-            self.enter_is_down = is_down;
+    fn see(&mut self, key: Key, now: Instant) {
+        if key.is_enter {
+            self.enter_is_down = key.is_down;
         }
-        if is_down {
+        if key.is_down {
             self.last_key = now;
         }
     }
 
-    /// How long to wait if nothing else is pressed. A key that is held down is repeated only
-    /// after a while, so it has to be let go of.
-    fn left(&self, now: Instant) -> Duration {
-        let until = match self.enter_is_down {
+    /// A key that is held down is repeated only after a while, so it has to be let go of.
+    fn is_over(&self, now: Instant) -> bool {
+        now >= match self.enter_is_down {
             true => self.end,
             false => self.end.min(self.last_key + QUIET),
-        };
-        until.saturating_duration_since(now)
+        }
     }
 }
 
@@ -200,6 +198,8 @@ enum News {
     End,
     /// The round it was asked in, see `App::round`.
     Statuses(usize, Agent, Report),
+    /// See `Chat::key`.
+    Chat(usize, chat::Event),
     Failed(String),
 }
 
@@ -314,6 +314,8 @@ struct Item {
     project: String,
     /// The folder in a form that can be compared.
     folder: String,
+    /// It is a chat whose session has no log yet.
+    is_new_chat: bool,
 }
 
 impl Item {
@@ -335,18 +337,29 @@ impl Item {
             project,
             prompts,
             session,
+            is_new_chat: false,
+        }
+    }
+
+    fn new_chat(chat: &Chat) -> Self {
+        let session = Session {
+            agent: chat.agent,
+            id: chat.id.clone(),
+            title: "new chat".to_owned(),
+            cwd: chat.folder.clone(),
+            branch: None,
+            updated: chat.opened,
+            logs: Vec::new(),
+        };
+        Self {
+            is_new_chat: true,
+            ..Self::new(session, None)
         }
     }
 
     fn id(&self) -> Id {
         id(&self.session)
     }
-}
-
-/// Windows does not distinguish letter case and slashes in paths.
-fn comparable(folder: &Path) -> String {
-    let folder = folder.to_string_lossy().replace('/', "\\");
-    folder.trim_end_matches('\\').to_lowercase()
 }
 
 enum Row {
@@ -359,9 +372,26 @@ enum Row {
 enum Action {
     Stay,
     Quit,
-    Open(Box<Command>),
+    Show(Choice),
     /// The files of a session, see `sources::files`.
     Delete(Id, Vec<PathBuf>),
+}
+
+/// A chat that you want to see.
+enum Choice {
+    New(Box<New>),
+    /// One that is open here, see `Chat::key`.
+    Open(usize),
+    /// The same with a hot key: after it you can type at once.
+    Switch(usize),
+}
+
+/// What a key is for while a chat is on the screen.
+enum Meaning<'a> {
+    Nothing,
+    Agent(&'a str),
+    /// Returns to the list or goes to another chat.
+    Leave(Option<usize>),
 }
 
 /// What you want to do with a session.
@@ -428,12 +458,19 @@ struct App {
     /// When a session was deleted last.
     deleted: Option<Instant>,
 
-    /// The Codex session that was opened last, if no other window had it.
-    opened: Option<String>,
-    /// If a new chat with Codex was started last: its folder and when you left it.
-    begun: Option<(String, SystemTime)>,
-    /// Such sessions after you have left them, and when it was.
+    /// The chats that are open here, oldest first.
+    chats: Vec<Chat>,
+    /// How many there have been.
+    opened: usize,
+    /// The one that was on the screen last, see `Chat::key`.
+    last_chat: Option<usize>,
+    /// When the last chat left the screen for the list.
+    left: Option<Instant>,
+    held: Held,
+    /// The Codex sessions that were open only here, after they were closed, and when it was.
     closed: HashMap<String, Instant>,
+    /// The chats with these sessions, their last ones may be not known yet.
+    ended: Vec<Visits>,
 }
 
 impl App {
@@ -465,23 +502,28 @@ impl App {
             enter_is_down: false,
             new_chat: None,
             deleted: None,
-            opened: None,
-            begun: None,
+            chats: Vec::new(),
+            opened: 0,
+            last_chat: None,
+            left: None,
+            held: Held::default(),
             closed: HashMap::new(),
+            ended: Vec::new(),
         }
     }
 
+    /// Shows the list until you quit or choose a chat.
     fn run(
         &mut self,
         terminal: &mut DefaultTerminal,
         news: &Receiver<News>,
         bell: &Bell,
-    ) -> io::Result<Option<Command>> {
+    ) -> io::Result<Option<Choice>> {
         loop {
             terminal.draw(|frame| self.draw(frame.buffer_mut()))?;
             // The age of sessions changes even if nothing else does.
             let redraw = Instant::now() + Duration::from_secs(20);
-            while !self.hear(news) && !event::poll(Duration::ZERO)? {
+            while !self.hear(news) && bell.peek()?.is_none() {
                 let left = redraw.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     break;
@@ -490,15 +532,31 @@ impl App {
             }
             let mut action = self.go_on();
             // All keys at once: a held key must not lag behind.
-            while matches!(action, Action::Stay) && event::poll(Duration::ZERO)? {
-                if let Event::Key(key) = event::read()? {
-                    action = self.key(key);
-                }
+            while matches!(action, Action::Stay)
+                && let Some(record) = bell.peek()?
+            {
+                // This takes one record. It does not tell the place of the key.
+                let event = match event::poll(Duration::ZERO)? {
+                    true => Some(event::read()?),
+                    false => None,
+                };
+                action = match (self.hot_key(record), event) {
+                    (Some(action), _) => action,
+                    (None, Some(Event::Key(key))) if !self.is_late(record) => self.key(key),
+                    _ => Action::Stay,
+                };
             }
             match action {
                 Action::Stay => {}
                 Action::Quit => return Ok(None),
-                Action::Open(command) => return Ok(Some(*command)),
+                Action::Show(choice) => {
+                    // Nobody answers the question any more.
+                    (self.message, self.asked) = (None, None);
+                    if let Some(chat) = &mut self.new_chat {
+                        chat.asked = false;
+                    }
+                    return Ok(Some(choice));
+                }
                 Action::Delete(id, files) => {
                     self.forget(&id, files.len(), trash::recycle(&files));
                 }
@@ -506,9 +564,198 @@ impl App {
         }
     }
 
+    /// What a hot key does in the list. `None` if this is another key.
+    fn hot_key(&mut self, record: Record) -> Option<Action> {
+        let (place, (alt, others)) = (record.place.into(), modifiers(record.state));
+        if record.key()? {
+            let key = hot_key(place, alt, others)?;
+            let is_new = self.held.press(place, Instant::now());
+            let chat = is_new.then(|| self.chat_for(key)).flatten();
+            let show = |chat| Action::Show(Choice::Switch(chat));
+            return Some(chat.map_or(Action::Stay, show));
+        }
+        self.held.release(place);
+        None
+    }
+
+    /// Whether this was meant for the last chat, but has come right after it: an answer of the
+    /// terminal to the agent. Or, if the agent has ended, any key: the last of several quick Ctrl+C
+    /// must not close the picker.
+    fn is_late(&self, record: Record) -> bool {
+        let has_ended = self.chat_for(HotKey::List).is_none();
+        self.left.is_some_and(|at| at.elapsed() < QUIET) && (record.is_sent() || has_ended)
+    }
+
+    /// The same for what has come before the list is back.
+    fn leave_out(&mut self, records: &[Record]) {
+        self.left = Some(Instant::now());
+        let mut typed = Typed::default();
+        typed.add(records);
+        self.let_go(chat::parts(&typed.take(true)));
+    }
+
+    /// Nobody gets these keys. But one that was held down may be let go of.
+    fn let_go<'a>(&mut self, parts: impl Iterator<Item = Input<'a>>) {
+        for part in parts {
+            if let Input::Key(key, _) = part
+                && !key.is_down
+            {
+                self.held.release(key.place);
+            }
+        }
+    }
+
+    /// The chat that this key brings to the screen from the list.
+    fn chat_for(&self, key: HotKey) -> Option<usize> {
+        let mut chats = self.chats.iter();
+        let chat = chats.find(|chat| match key {
+            HotKey::Chat(number) => chat.number == Some(number),
+            HotKey::List => self.last_chat == Some(chat.key),
+        });
+        chat.map(|chat| chat.key)
+    }
+
+    /// Starts an agent. Returns the key of its chat.
+    fn begin(
+        &mut self,
+        new: New,
+        tell: &(impl Fn(News) + Clone + Send + 'static),
+    ) -> io::Result<Option<usize>> {
+        let (key, tell) = (self.opened, tell.clone());
+        self.opened += 1;
+        let tell = move |event| tell(News::Chat(key, event));
+        let agent = new.agent.name();
+        match Chat::open(key, new, terminal::size()?, tell) {
+            Ok(chat) => {
+                self.add_chat(chat);
+                Ok(Some(key))
+            }
+            Err(e) => {
+                self.message = Some(format!("cannot start {agent}: {e}"));
+                Ok(None)
+            }
+        }
+    }
+
+    fn add_chat(&mut self, chat: Chat) {
+        self.closed.remove(&chat.id);
+        self.last_chat = Some(chat.key);
+        self.chats.push(chat);
+        self.number_chats();
+    }
+
+    /// Each chat keeps its number until it is closed.
+    fn number_chats(&mut self) {
+        let taken: Vec<_> = self.chats.iter().filter_map(|chat| chat.number).collect();
+        let free = (1..=NUMBERS).filter(|number| !taken.contains(number));
+        let without = self.chats.iter_mut().filter(|chat| chat.number.is_none());
+        for (chat, number) in without.zip(free) {
+            chat.number = Some(number);
+        }
+    }
+
+    /// Gives the terminal to a chat until it ends or you leave it. Returns the chat that you have
+    /// chosen instead of the list.
+    fn on_screen(
+        &mut self,
+        key: usize,
+        mut quiet: Option<Quiet>,
+        news: &Receiver<News>,
+        bell: &Bell,
+    ) -> io::Result<Option<usize>> {
+        const LONG: Duration = Duration::from_secs(60 * 60);
+        self.last_chat = Some(key);
+        // It stays selected in the list even if it ends now.
+        self.select_last_chat();
+        let mut size = terminal::size()?;
+        let mut typed = Typed::default();
+        let mut last_typed = Instant::now();
+        loop {
+            self.hear(news);
+            let Some(n) = self.chats.iter().position(|chat| chat.key == key) else {
+                // The agent has ended.
+                return Ok(None);
+            };
+            // One that has just been opened is there from the beginning.
+            if !self.chats[n].is_shown() {
+                self.chats[n].show(size);
+            }
+            let records = bell.take()?;
+            if records.iter().any(Record::is_size) {
+                size = terminal::size()?;
+                self.chats[n].resize(size);
+            }
+            let now = Instant::now();
+            if !records.is_empty() {
+                last_typed = now;
+                typed.add(&records);
+            }
+            let text = typed.take(now - last_typed >= AT_ONCE);
+            let mut input = Vec::new();
+            let mut parts = chat::parts(&text);
+            while let Some(part) = parts.next() {
+                match self.meaning(&part, key, &mut quiet, now) {
+                    Meaning::Agent(text) => input.push(text),
+                    Meaning::Nothing => {}
+                    Meaning::Leave(next) => {
+                        self.let_go(parts);
+                        self.chats[n].type_in(&input);
+                        self.chats[n].hide(bell)?;
+                        return Ok(next);
+                    }
+                }
+            }
+            self.chats[n].type_in(&input);
+            bell.wait(if typed.is_empty() { LONG } else { AT_ONCE })?;
+        }
+    }
+
+    /// What to do with something that has come from the terminal while this chat is there.
+    fn meaning<'a>(
+        &mut self,
+        part: &Input<'a>,
+        chat: usize,
+        quiet: &mut Option<Quiet>,
+        now: Instant,
+    ) -> Meaning<'a> {
+        if quiet.as_ref().is_some_and(|quiet| quiet.is_over(now)) {
+            *quiet = None;
+        }
+        let (key, text) = match *part {
+            Input::Key(key, text) => (key, text),
+            // Without its beginning it is a text and not an answer to the agent.
+            Input::Other(text) if quiet.is_some() && !text.starts_with('\x1b') => {
+                return Meaning::Nothing;
+            }
+            Input::Other(text) => return Meaning::Agent(text),
+        };
+        if !key.is_down {
+            self.held.release(key.place);
+        }
+        if let Some(hot) = key.hot {
+            if !key.is_down || !self.held.press(key.place, now) {
+                return Meaning::Nothing;
+            }
+            return match (hot, self.chat_for(hot)) {
+                (HotKey::List, _) => Meaning::Leave(None),
+                (_, Some(next)) if next != chat => Meaning::Leave(Some(next)),
+                _ => Meaning::Nothing,
+            };
+        }
+        match quiet {
+            Some(quiet) => {
+                quiet.see(key, now);
+                Meaning::Nothing
+            }
+            None => Meaning::Agent(text),
+        }
+    }
+
     /// Takes in what the background threads have found. Returns whether anything changed.
     fn hear(&mut self, news: &Receiver<News>) -> bool {
-        let current = self.current().map(Item::id);
+        let mut current = self.current().map(Item::id);
+        let chat = current.as_ref().and_then(|id| self.chat(id));
+        let chat = chat.map(|chat| chat.key);
         let was_reading = self.reading;
         let mut changed = false;
         for news in news.try_iter() {
@@ -525,21 +772,27 @@ impl App {
                         continue;
                     }
                     self.reports.insert(agent, new);
+                    self.recognize(agent);
                 }
-                News::List(items) => self.items = items,
+                News::List(items) => {
+                    // The first session of all may be the one of a new chat.
+                    items.iter().for_each(|item| self.see_new(&item.session));
+                    self.items = items;
+                }
                 News::Read(item) => {
                     let id = item.id();
                     match self.items.iter_mut().find(|old| old.id() == id) {
                         Some(old) => *old = *item,
                         // Of those that are equally new it is the first.
                         None => {
-                            self.see_begun(&item.session);
+                            self.see_new(&item.session);
                             self.items.insert(0, *item);
                         }
                     }
                 }
                 News::Gone(id) => self.items.retain(|item| item.id() != id),
                 News::End => self.reading = false,
+                News::Chat(key, event) => self.follow_chat(key, event),
                 News::Failed(reason) => {
                     self.reading = false;
                     // The first failure is the cause of the others.
@@ -549,16 +802,24 @@ impl App {
             changed = true;
         }
         if changed {
+            self.place_chats();
             self.sort(was_reading);
             self.refresh();
-            // The selection stays on its session even if the session has moved.
-            let place = current.and_then(|id| {
-                let mut shown = self.shown.iter();
-                shown.position(|&i| self.items[i].id() == id)
-            });
-            self.select(place.unwrap_or(self.selected));
+            // The selection stays on its session even if the session has moved, and on its chat
+            // even if that has got another session.
+            if let Some(chat) = self.chats.iter().find(|open| Some(open.key) == chat) {
+                current = Some((chat.agent, chat.id.clone()));
+            }
+            self.select_session(current.as_ref());
         }
         changed
+    }
+
+    /// If it is not in the list, the selection stays where it is.
+    fn select_session(&mut self, id: Option<&Id>) {
+        let is_it = |&i: &usize| Some(self.items[i].id()).as_ref() == id;
+        let place = self.shown.iter().position(is_it);
+        self.select(place.unwrap_or(self.selected));
     }
 
     /// The newest sessions go first. If it is not `exact`, those that are active now stay where
@@ -575,33 +836,124 @@ impl App {
         });
     }
 
-    /// The agent has ended and the picker is back.
+    /// The list is back on the screen, and the last chat is selected in it.
     fn came_back(&mut self) {
         // The agent had the keyboard when the key was let go of.
         self.enter_is_down = false;
-        let opened = self.opened.take();
-        self.closed.extend(opened.map(|id| (id, Instant::now())));
-        if let Some((_, left)) = &mut self.begun {
-            *left = SystemTime::now();
+        self.place_chats();
+        self.refresh();
+        self.select_last_chat();
+    }
+
+    fn select_last_chat(&mut self) {
+        let mut chats = self.chats.iter();
+        let last = chats.find(|chat| self.last_chat == Some(chat.key));
+        let last = last.map(|chat| (chat.agent, chat.id.clone()));
+        self.select_session(last.as_ref());
+    }
+
+    /// The chat with this session if it is open here.
+    fn chat(&self, (agent, id): &Id) -> Option<&Chat> {
+        let mut chats = self.chats.iter();
+        chats.find(|chat| chat.agent == *agent && chat.id == *id)
+    }
+
+    fn follow_chat(&mut self, key: usize, event: chat::Event) {
+        let Some(n) = self.chats.iter().position(|chat| chat.key == key) else {
+            return;
+        };
+        match event {
+            chat::Event::Started(host) => {
+                self.chats[n].host = Some(host);
+                self.recognize(self.chats[n].agent);
+            }
+            chat::Event::Hidden => {}
+            chat::Event::Ended(message) => {
+                let mut chat = self.chats.remove(n);
+                chat.visits.end();
+                self.number_chats();
+                if !message.is_empty() {
+                    // But a question that you are reading stays.
+                    self.message.get_or_insert(message);
+                }
+                if chat.is_only_here {
+                    self.close(chat.agent, &chat.id);
+                    self.ended.push(chat.visits);
+                }
+            }
         }
     }
 
-    /// The ID of a new chat is known only when its log is found. If it is the one that was started
-    /// here, it is closed like any other session you have left.
-    fn see_begun(&mut self, session: &Session) {
-        let Some((folder, left)) = &self.begun else {
+    /// A session that was open only here is closed.
+    fn close(&mut self, agent: Agent, id: &str) {
+        if agent == Agent::Codex {
+            self.closed.insert(id.to_owned(), Instant::now());
+        }
+        // The last report still has it. But its work may go on without a window.
+        if let Some((_, report)) = self.reports.get_mut(&agent)
+            && report.status(id) == Some(Status::Ready)
+        {
+            report.open.remove(id);
+        }
+    }
+
+    /// Finds out which sessions the chats have if the agent tells what process has them open.
+    fn recognize(&mut self, agent: Agent) {
+        let is_open = self.chats.iter().any(|chat| chat.agent == agent);
+        let Some((_, report)) = self.reports.get(&agent).filter(|_| is_open) else {
             return;
         };
-        let is_begun = session.agent == Agent::Codex
-            && session.updated <= *left
-            && comparable(&session.cwd) == *folder;
-        if is_begun {
-            self.closed.insert(session.id.clone(), Instant::now());
+        for (id, open) in &report.open {
+            let host = open.process.and_then(console::host);
+            let mut chats = self.chats.iter_mut().filter(|chat| chat.agent == agent);
+            if let Some(chat) = chats.find(|chat| host.is_some() && chat.host == host) {
+                chat.id.clone_from(id);
+                chat.is_new = false;
+            }
+        }
+    }
+
+    /// Other agents do not tell it. But a session that has just appeared may have been started in
+    /// one of the chats: a new one, or some commands start another session.
+    fn see_new(&mut self, session: &Session) {
+        let agent = session.agent;
+        let report = self.reports.get(&agent).map(|(_, report)| report);
+        let mut open = report.into_iter().flat_map(|report| report.open.values());
+        if open.any(|open| open.process.is_some()) {
+            return;
+        }
+        // You may have switched between two chats just then. One without a session goes first, then
+        // the one that came to the screen last.
+        let chats = self.chats.iter_mut().filter_map(|chat| {
+            let start = chat.visits.start_of(session)?;
+            Some(((chat.is_new, start), chat))
+        });
+        if let Some((_, chat)) = chats.max_by_key(|(key, _)| *key) {
+            let last = mem::replace(&mut chat.id, session.id.clone());
+            chat.is_new = false;
+            if mem::replace(&mut chat.is_only_here, true) {
+                self.close(agent, &last);
+            }
+        } else if self
+            .ended
+            .iter()
+            .any(|visits| visits.start_of(session).is_some())
+        {
             // Codex may have answered before the log was read.
-            if let Some((_, report)) = self.reports.get_mut(&Agent::Codex)
-                && report.status(&session.id) == Some(Status::Ready)
-            {
-                report.open.remove(&session.id);
+            self.close(agent, &session.id);
+        }
+    }
+
+    /// Chats are in the list even if their sessions have no logs yet.
+    fn place_chats(&mut self) {
+        let Self { chats, items, .. } = self;
+        let is_it = |item: &Item, chat: &Chat| {
+            chat.agent == item.session.agent && chat.id == item.session.id
+        };
+        items.retain(|item| !item.is_new_chat || chats.iter().any(|chat| is_it(item, chat)));
+        for chat in chats {
+            if !items.iter().any(|item| is_it(item, chat)) {
+                items.insert(0, Item::new_chat(chat));
             }
         }
     }
@@ -623,13 +975,22 @@ impl App {
     /// `None` if the status is not known.
     fn status(&self, session: &Session) -> Option<Status> {
         let (_, report) = self.reports.get(&session.agent)?;
-        report.status(&session.id)
+        match report.status(&session.id) {
+            // The agent does not know about it yet, but it is open here.
+            Some(Status::Inactive) if self.chat(&id(session)).is_some() => Some(Status::Ready),
+            status => status,
+        }
     }
 
     /// Whether the agent has been asked in this round which sessions are open.
     fn heard(&self, agent: Agent) -> bool {
         let last = self.reports.get(&agent);
         last.is_some_and(|(round, _)| *round == self.round)
+    }
+
+    /// Whether no window has the session open.
+    fn is_closed(&self, session: &Session) -> bool {
+        self.heard(session.agent) && self.status(session) == Some(Status::Inactive)
     }
 
     /// Rebuilds the list from the sessions and the filters.
@@ -835,6 +1196,9 @@ impl App {
             return Action::Stay;
         };
         let id = self.items[i].id();
+        if let Some(chat) = self.chat(&id) {
+            return Action::Show(Choice::Open(chat.key));
+        }
         if asked.as_ref() != Some(&id)
             && let Some(question) = self.question(&id)
         {
@@ -843,10 +1207,7 @@ impl App {
             self.asked = Some((Wish::Open, id));
             return Action::Stay;
         }
-        let is_closed =
-            self.heard(id.0) && self.status(&self.items[i].session) == Some(Status::Inactive);
-        self.opened = (id.0 == Agent::Codex && is_closed).then_some(id.1);
-        self.begun = None;
+        let is_only_here = self.is_closed(&self.items[i].session);
         let item = &mut self.items[i];
         if item.prompts.is_none() {
             // The quick list may not know the last folder of the session.
@@ -854,7 +1215,12 @@ impl App {
             item.session.refine(&details);
         }
         match launch::command(&item.session) {
-            Ok(command) => Action::Open(Box::new(command)),
+            Ok(command) => Action::Show(Choice::New(Box::new(New {
+                agent: id.0,
+                id: Some(id.1),
+                command,
+                is_only_here,
+            }))),
             Err(message) => {
                 self.message = Some(message);
                 Action::Stay
@@ -870,6 +1236,11 @@ impl App {
         let id = item.id();
         // The list can change while you are reading the question.
         if confirmed.is_some_and(|confirmed| *confirmed != id) {
+            return Action::Stay;
+        }
+        if self.chat(&id).is_some() {
+            let reason = "This session is open here. Close it before deleting it.";
+            self.message = Some(reason.to_owned());
             return Action::Stay;
         }
         let is_known = self.status(&item.session).is_some();
@@ -1005,12 +1376,14 @@ impl App {
             }
         };
         let (agent, program) = &chat.agents[chat.agent];
-        let command = launch::new_chat(program, &folder);
-        let is_codex = *agent == Agent::Codex;
-        self.opened = None;
-        self.begun = is_codex.then(|| (comparable(&folder), SystemTime::now()));
+        let new = New {
+            agent: *agent,
+            id: None,
+            command: launch::new_chat(program, &folder),
+            is_only_here: true,
+        };
         self.new_chat = None;
-        Action::Open(Box::new(command))
+        Action::Show(Choice::New(Box::new(new)))
     }
 
     /// What to ask before a session is opened, if anything.
@@ -1211,20 +1584,28 @@ impl App {
         let theme = self.theme;
         let item = &self.items[self.shown[n]];
         let (base, faint, marker) = if n == self.selected {
-            (theme.selected, theme.selected, "▎ ")
+            (theme.selected, theme.selected, "▎")
         } else {
-            (Style::new(), Style::new().fg(theme.dim), "  ")
+            (Style::new(), Style::new().fg(theme.dim), " ")
+        };
+        // The column with the numbers of chats is there only if there are chats.
+        let number = match self.chat(&item.id()).map(|chat| chat.number) {
+            _ if self.chats.is_empty() => String::new(),
+            None => " ".to_owned(),
+            Some(None) => "+".to_owned(),
+            Some(Some(number)) => (number % NUMBERS).to_string(),
         };
         let agent = item.session.agent;
         let mut line = vec![
             Span::styled(marker, base),
+            Span::styled(format!("{number} "), base.bold()),
             self.circle(self.status(&item.session)),
             Span::raw(" "),
             Span::styled(format!("{:<9}", agent.name()), theme.agent(agent)),
         ];
         // Then the title, the project if there are no groups, and the age.
         let project = if self.grouped { 0 } else { 13 };
-        let room = width.saturating_sub(13 + project + 5);
+        let room = width.saturating_sub(13 + number.len() + project + 5);
         line.extend(self.cell(&item.session.title, room, base));
         if !self.grouped {
             line.push(Span::raw(" "));
@@ -1376,6 +1757,7 @@ impl App {
                 ("Tab", "scope"),
                 ("Shift+Tab", "agent"),
                 ("Esc", esc),
+                ("Alt+`", "list ↔ chat"),
             ]),
             keys(&[
                 ("Shift+Enter", "new chat"),
@@ -1677,7 +2059,7 @@ mod tests {
             let open = Open {
                 status,
                 reason,
-                asleep: false,
+                ..Open::default()
             };
             (id.to_owned(), open)
         });
@@ -1692,6 +2074,37 @@ mod tests {
         let (sender, news) = mpsc::channel();
         sender.send(report).unwrap();
         app.hear(&news)
+    }
+
+    /// Starts a chat without an agent and leaves it. Returns its key.
+    fn start(app: &mut App, new: New) -> usize {
+        let key = app.opened;
+        app.opened += 1;
+        let nowhere = fs::File::options().write(true).open("NUL").unwrap();
+        app.add_chat(Chat::new(key, new, nowhere));
+        app.chats.last_mut().unwrap().visits.end();
+        app.came_back();
+        app.round += 1;
+        key
+    }
+
+    /// The same with the selected session.
+    fn open(app: &mut App) -> usize {
+        let session = app.current().unwrap().session.clone();
+        let is_only_here = app.is_closed(&session);
+        let new = New {
+            agent: session.agent,
+            id: Some(session.id),
+            command: launch::new_chat(Path::new("agent"), &session.cwd),
+            is_only_here,
+        };
+        start(app, new)
+    }
+
+    /// The agent in this chat ends.
+    fn end(app: &mut App, key: usize, message: &str) {
+        let event = chat::Event::Ended(message.to_owned());
+        hear(app, News::Chat(key, event));
     }
 
     /// The sessions from the mock-up.
@@ -1828,7 +2241,7 @@ mod tests {
 │    agy      Лабораторна: комп’ютерні мережі             3d │ подстроки                           │
 │  ○ claude   Симплекс-метод, звіт                        5d │                                     │
 └────────────────────────────────────────────────────────────┴─────────────────────────────────────┘
- ↑↓ move  Enter resume  Tab scope  Shift+Tab agent  Esc quit
+ ↑↓ move  Enter resume  Tab scope  Shift+Tab agent  Esc quit  Alt+` list ↔ chat
  Shift+Enter new chat  Del delete  ←→ status  ^G group: project  ^T theme: dark";
         assert_eq!(
             screen(&mut mock_up(), 100, 21),
@@ -2133,8 +2546,8 @@ mod tests {
         let mut app = app(vec![item(Agent::Claude, GONE, 1, "one", &[])]);
         let asleep = Open {
             status: Some(Status::Ready),
-            reason: None,
             asleep: true,
+            ..Open::default()
         };
         let report = Report {
             answered: true,
@@ -2300,10 +2713,9 @@ mod tests {
         let ready = [("one-1", Some(Status::Ready))];
         let codex = || {
             let mut app = app(vec![item(Agent::Codex, GONE, 1, "one", &[])]);
-            // It was not open anywhere. You open it and leave it again.
-            press(&mut app, KeyCode::Enter);
-            app.came_back();
-            app.round += 1;
+            // It was not open anywhere. You open it and close it again.
+            let chat = open(&mut app);
+            end(&mut app, chat, "");
             app
         };
         let mut app = codex();
@@ -2314,8 +2726,11 @@ mod tests {
         // It can be opened again without a question, and it is still known where it was open.
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.message.as_deref(), Some(OPENED));
-        app.came_back();
-        app.round += 1;
+        let chat = open(&mut app);
+        tell(&mut app, Agent::Codex, &ready);
+        assert_eq!(app.counts, [1, 0, 0, 1, 0]);
+        end(&mut app, chat, "");
+        assert_eq!(app.counts, [1, 0, 0, 0, 1]);
         tell(&mut app, Agent::Codex, &ready);
         assert_eq!(app.counts, [1, 0, 0, 0, 1]);
         // It is gone and then open again: this is another window.
@@ -2339,6 +2754,264 @@ mod tests {
         assert_eq!(app.counts, [1, 0, 0, 1, 0]);
     }
 
+    fn record(place: u16, is_alt: bool, is_down: bool) -> Record {
+        Record::of_key(1, place, 0, if is_alt { 2 } else { 0 }, is_down)
+    }
+
+    /// Where a hot key leads. The key is let go of afterwards.
+    fn hot(app: &mut App, place: u16) -> Option<usize> {
+        let action = app.hot_key(record(place, place != 88, true)).unwrap();
+        assert!(app.hot_key(record(place, false, false)).is_none());
+        match action {
+            Action::Show(Choice::Switch(key)) => Some(key),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn switches_between_chats() {
+        let titles: Vec<_> = (0..12).map(|n| format!("chat{n}")).collect();
+        let items = titles
+            .iter()
+            .map(|title| item(Agent::Agy, GONE, 1, title, &[]));
+        let mut app = app(items.collect());
+        assert_eq!((hot(&mut app, 2), hot(&mut app, 41)), (None, None));
+        for (n, title) in titles.iter().enumerate() {
+            let place = app
+                .items
+                .iter()
+                .position(|item| item.session.title == *title);
+            app.selected = app.shown.iter().position(|&i| Some(i) == place).unwrap();
+            assert_eq!(open(&mut app), n);
+            assert_eq!(selected(&app), title);
+        }
+        // The digits from 1 to 0, there is nothing for the last two.
+        for n in 0..10 {
+            assert_eq!(hot(&mut app, n as u16 + 2), Some(n));
+        }
+        let numbers = |app: &App| -> Vec<_> { app.chats.iter().map(|chat| chat.number).collect() };
+        assert_eq!(numbers(&app)[9..], [Some(10), None, None]);
+        // The key before 1 and F12 lead to the last one.
+        assert_eq!((hot(&mut app, 41), hot(&mut app, 88)), (Some(11), Some(11)));
+        // The others keep their numbers, and the next chat gets the one that is free.
+        end(&mut app, 2, "");
+        end(&mut app, 11, "agy ended with exit code: 1.");
+        assert_eq!(app.message.as_deref(), Some("agy ended with exit code: 1."));
+        assert_eq!(hot(&mut app, 41), None);
+        assert_eq!(numbers(&app)[..3], [Some(1), Some(2), Some(4)]);
+        assert_eq!(numbers(&app)[9..], [Some(3)]);
+        assert_eq!(hot(&mut app, 4), Some(10));
+
+        // Other keys are not hot, a held one is one press.
+        assert!(app.hot_key(record(2, false, true)).is_none());
+        assert!(app.hot_key(record(12, true, true)).is_none());
+        for expected in [true, false, false] {
+            let action = app.hot_key(record(2, true, true)).unwrap();
+            assert_eq!(matches!(action, Action::Show(Choice::Switch(0))), expected);
+        }
+
+        // The chat that was on the screen stays selected, also if it has ended there.
+        app.last_chat = Some(5);
+        app.select_last_chat();
+        assert_eq!(selected(&app), "chat5");
+        end(&mut app, 5, "");
+        app.came_back();
+        assert_eq!(selected(&app), "chat5");
+    }
+
+    #[test]
+    fn keys_in_a_chat_are_for_the_agent() {
+        let items = ["one", "two"].map(|title| item(Agent::Agy, GONE, 1, title, &[]));
+        let mut app = app(items.into());
+        assert_eq!((open(&mut app), open(&mut app)), (0, 1));
+        let now = Instant::now();
+        // What the first chat gets, and where it leads.
+        let mut typed = |text: &str, quiet: &mut Option<Quiet>, now| {
+            let mut left = None;
+            let mut input = String::new();
+            for part in chat::parts(text) {
+                match app.meaning(&part, 0, quiet, now) {
+                    Meaning::Agent(text) => input += text,
+                    Meaning::Leave(next) => left = Some(next),
+                    Meaning::Nothing => {}
+                }
+            }
+            (input, left)
+        };
+        let press =
+            |(code, place, state): (u32, u32, u32)| format!("\x1b[{code};{place};0;1;{state};1_");
+        let release =
+            |(code, place, state): (u32, u32, u32)| format!("\x1b[{code};{place};0;0;{state};1_");
+        let tap = |key| press(key) + &release(key);
+        let (one, two, list) = ((49, 2, 2), (50, 3, 2), (192, 41, 2));
+
+        // Everything but the hot keys goes on, also text and answers of the terminal.
+        let text = tap((65, 30, 0)) + "text\x1b[1;1R\x1b[200~";
+        assert_eq!(typed(&text, &mut None, now), (text.clone(), None));
+        // Its own number does nothing, and neither does one that no chat has.
+        let nothing = (String::new(), None);
+        assert_eq!(typed(&tap(one), &mut None, now), nothing);
+        assert_eq!(typed(&tap((51, 4, 2)), &mut None, now), nothing);
+        let to_other = (String::new(), Some(Some(1)));
+        assert_eq!(typed(&tap(two), &mut None, now), to_other);
+        let to_list = (String::new(), Some(None));
+        assert_eq!(typed(&press(list), &mut None, now), to_list);
+        // It is held down until it is let go of, even if that is told without Alt.
+        assert_eq!(typed(&press(list), &mut None, now), nothing);
+        typed(&release((192, 41, 0)), &mut None, now);
+        assert_eq!(typed(&press(list), &mut None, now), to_list);
+
+        // Right after an Enter only the answers go on, and the hot keys work.
+        let mut quiet = Some(Quiet::new(false, now));
+        let (enter, answer) = ((13, 28, 0), "\x1b[1;1R");
+        let text = tap(enter) + "\r" + answer;
+        assert_eq!(typed(&text, &mut quiet, now), (answer.to_owned(), None));
+        assert_eq!(typed(&tap(two), &mut quiet, now), to_other);
+        let later = now + QUIET;
+        assert_eq!(typed(&tap(enter), &mut quiet, later), (tap(enter), None));
+        assert!(quiet.is_none());
+    }
+
+    #[test]
+    fn late_input_of_a_chat_is_not_for_the_list() {
+        let mut app = app(vec![item(Agent::Agy, GONE, 1, "one", &[])]);
+        let key = Record::of_key(67, 46, 3, 8, true);
+        let answer = Record::of_key(0, 0, 27, 0, true);
+        assert!(!app.is_late(key) && !app.is_late(answer));
+        let chat = open(&mut app);
+        app.held.press(41, Instant::now());
+        app.leave_out(&[Record::of_key(192, 41, 96, 2, false)]);
+        assert!(app.held.press(41, Instant::now()), "it was let go of");
+        assert!(!app.is_late(key) && app.is_late(answer));
+        // The agent has ended instead.
+        end(&mut app, chat, "");
+        assert!(app.is_late(key) && app.is_late(answer));
+        app.left = Instant::now().checked_sub(QUIET);
+        assert!(!app.is_late(key) && !app.is_late(answer));
+    }
+
+    #[test]
+    fn shows_the_numbers_of_chats() {
+        let mut app = mock_up();
+        press(&mut app, KeyCode::Down);
+        let chat = open(&mut app);
+        app.chats[0].number = Some(10);
+        let text = screen(&mut app, 100, 28);
+        for row in [
+            "\n│   ● claude   Ядра на asm!: find_byte и find_substr      4m │",
+            "\n│▎0 ● codex    Parser for rollout files                   2h │",
+        ] {
+            assert!(text.contains(row), "{text}");
+        }
+        app.chats[0].number = None;
+        assert!(screen(&mut app, 100, 28).contains("\n│▎+ ● codex    Parser"));
+        // Enter returns to it without a question.
+        let action = press(&mut app, KeyCode::Enter);
+        assert!(matches!(action, Action::Show(Choice::Open(key)) if key == chat));
+        end(&mut app, chat, "");
+        assert!(
+            screen(&mut app, 100, 28).contains("\n│▎ ● codex    Parser") || app.chats.is_empty()
+        );
+    }
+
+    #[test]
+    fn a_new_chat_is_in_the_list_before_it_has_a_log() {
+        let mut app = app(vec![item(Agent::Kimi, HERE, 1, "old", &["message"])]);
+        let new = |agent| New {
+            agent,
+            id: None,
+            command: launch::new_chat(Path::new("agent"), Path::new(HERE)),
+            is_only_here: true,
+        };
+        for agent in [Agent::Claude, Agent::Codex] {
+            start(&mut app, new(agent));
+            tell(&mut app, agent, &[]);
+        }
+        assert_eq!(
+            listed(&app),
+            ["# simplePicker (current)", "new", "new", "old"]
+        );
+        // The last one is selected. Nobody else has them, and they wait for you.
+        assert_eq!(app.current().unwrap().session.agent, Agent::Codex);
+        assert_eq!(app.counts, [3, 0, 0, 2, 0]);
+        assert!(matches!(press(&mut app, KeyCode::Delete), Action::Stay));
+        assert!(app.message.take().unwrap().contains("is open here"));
+
+        // The log of Codex appears, and the selection stays on the chat.
+        let read = |app: &mut App, agent, title| {
+            let mut item = item(agent, HERE, 0, title, &["message"]);
+            item.session.updated = SystemTime::now();
+            hear(app, News::Read(Box::new(item)));
+        };
+        app.chats[1].visits.start();
+        read(&mut app, Agent::Codex, "begun");
+        assert_eq!(selected(&app), "begun");
+        assert_eq!(app.chats[1].id, "begun-0");
+        assert_eq!(listed(&app).len(), 4);
+        // Another agent, or the same one in another folder.
+        read(&mut app, Agent::Agy, "other");
+        assert_eq!(app.chats[0].id, "new chat 0");
+        // A command of the agent has started one more session.
+        read(&mut app, Agent::Codex, "after /new");
+        assert_eq!(app.chats[1].id, "after /new-0");
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            Action::Show(Choice::Open(1))
+        ));
+        // You have switched to another chat right after the first message in a new one.
+        app.chats[1].visits.end();
+        start(&mut app, new(Agent::Codex));
+        app.chats[1].visits.start();
+        read(&mut app, Agent::Codex, "first");
+        assert_eq!(app.chats[2].id, "first-0");
+        read(&mut app, Agent::Codex, "second");
+        let ids = [&app.chats[1].id, &app.chats[2].id];
+        assert_eq!(ids, ["second-0", "first-0"]);
+        end(&mut app, 2, "");
+
+        end(&mut app, 1, "");
+        end(&mut app, 0, "");
+        assert_eq!(app.items.iter().filter(|item| item.is_new_chat).count(), 0);
+    }
+
+    #[test]
+    fn finds_the_session_of_a_chat_by_its_process() {
+        let me = std::process::id();
+        let host = console::host(me);
+        let mut app = app(vec![
+            item(Agent::Claude, HERE, 1, "one", &[]),
+            item(Agent::Claude, HERE, 2, "two", &[]),
+        ]);
+        let chat = open(&mut app);
+        hear(
+            &mut app,
+            News::Chat(chat, chat::Event::Started(host.unwrap_or_default())),
+        );
+        let mut tell = |id: &str, process| {
+            let open = Open {
+                status: Some(Status::Working),
+                process: Some(process),
+                ..Open::default()
+            };
+            let report = Report {
+                answered: true,
+                open: HashMap::from([(id.to_owned(), open)]),
+            };
+            hear(&mut app, News::Statuses(1, Agent::Claude, report));
+            (app.chats[0].id.clone(), selected(&app).to_owned())
+        };
+        let expect = |id: &str, title: &str| (id.to_owned(), title.to_owned());
+        assert_eq!(tell("one-1", me), expect("one-1", "one"));
+        // Another window.
+        assert_eq!(tell("two-2", 4), expect("one-1", "one"));
+        if host.is_some() {
+            // You have chosen another session in the agent itself.
+            assert_eq!(tell("two-2", me), expect("two-2", "two"));
+            // It has no log yet.
+            assert_eq!(tell("three", me), expect("three", "new chat"));
+        }
+    }
+
     #[test]
     fn sessions_open_elsewhere_stay_ready() {
         for agent in [Agent::Codex, Agent::Claude] {
@@ -2352,8 +3025,8 @@ mod tests {
                 press(&mut app, KeyCode::Enter);
                 press(&mut app, KeyCode::Enter);
                 assert_eq!(app.message.as_deref(), Some(OPENED));
-                app.came_back();
-                app.round += 1;
+                let chat = open(&mut app);
+                end(&mut app, chat, "");
                 tell(&mut app, agent, &ready);
                 assert_eq!(app.counts, [1, 0, 0, 1, 0]);
                 app.round += 1;
@@ -2361,9 +3034,9 @@ mod tests {
         }
         // A session of Claude Code that goes on in the background is really open.
         let mut app = app(vec![item(Agent::Claude, GONE, 1, "one", &[])]);
-        press(&mut app, KeyCode::Enter);
-        app.came_back();
-        app.round += 1;
+        let chat = open(&mut app);
+        end(&mut app, chat, "");
+        assert_eq!(app.counts, [1, 0, 0, 0, 1]);
         tell(&mut app, Agent::Claude, &[("one-1", Some(Status::Ready))]);
         assert_eq!(app.counts, [1, 0, 0, 1, 0]);
     }
@@ -2542,10 +3215,12 @@ mod tests {
         assert!(matches!(press(&mut app, KeyCode::Enter), Action::Stay));
         assert_eq!(app.message, None);
 
-        // You have just left this one, and Codex still has it.
-        press(&mut app, KeyCode::Enter);
-        app.came_back();
-        app.round += 1;
+        // You have just closed this one, and Codex still has it.
+        app.tab = 0;
+        let chat = open(&mut app);
+        tell(&mut app, Agent::Codex, &[]);
+        refused(&mut app, "This session is open here. Close it");
+        end(&mut app, chat, "");
         let ready = [(&*codex_id(1), Some(Status::Ready))];
         tell(&mut app, Agent::Codex, &ready);
         refused(&mut app, "Codex has not let go of this session yet.");
@@ -2570,8 +3245,8 @@ mod tests {
         // A session of Claude Code that no program has open can be deleted.
         let asleep = Open {
             status: Some(Status::Ready),
-            reason: None,
             asleep: true,
+            ..Open::default()
         };
         let report = Report {
             answered: true,
@@ -2870,11 +3545,12 @@ mod tests {
                 last = press(&mut app, *key);
             }
             let folder = match last {
-                Action::Open(command) => {
+                Action::Show(Choice::New(new)) => {
                     assert!(app.new_chat.is_none());
-                    assert_eq!(command.get_program(), "codex.exe");
-                    assert_eq!(command.get_args().count(), 0);
-                    Some(command.get_current_dir().unwrap().to_owned())
+                    assert_eq!((new.agent, new.id), (Agent::Codex, None));
+                    assert_eq!(new.command.program, Path::new("codex.exe"));
+                    assert!(new.command.args.is_empty());
+                    Some(new.command.folder)
                 }
                 _ => None,
             };
@@ -2928,7 +3604,10 @@ mod tests {
         assert!(app.new_chat.is_some());
         app.key(key(KeyEventKind::Release));
         // Shift may still be down at the second Enter.
-        assert!(matches!(app.key(key(KeyEventKind::Press)), Action::Open(_)));
+        assert!(matches!(
+            app.key(key(KeyEventKind::Press)),
+            Action::Show(Choice::New(_))
+        ));
     }
 
     #[test]
@@ -2939,22 +3618,30 @@ mod tests {
             ("new-0", Some(Status::Ready)),
             ("old-9", Some(Status::Ready)),
         ];
-        let new = |folder: &str, updated| {
+        let new = |folder: &str, later: u64| {
             let mut new = item(Agent::Codex, folder, 0, "new", &["message"]);
-            new.session.updated = updated;
+            new.session.updated = SystemTime::now() + Duration::from_secs(later);
             News::Read(Box::new(new))
         };
-        // You have chatted and left. It does not matter whether Codex or the log is faster.
-        let left = |agent, codex_is_first: bool, news: News| {
-            let mut app = app(vec![item(Agent::Codex, folder, 9, "old", &[])]);
+        // You have chatted and closed it. It does not matter whether Codex or the log is faster.
+        let closed = |agent, codex_is_first: bool, folder: &str, later| {
+            let mut app = app(vec![item(
+                Agent::Codex,
+                dir.0.to_str().unwrap(),
+                9,
+                "old",
+                &[],
+            )]);
             app.prepare(agents(&[agent]));
-            assert!(matches!(press(&mut app, KeyCode::Enter), Action::Open(_)));
-            app.came_back();
-            app.round += 1;
+            let Action::Show(Choice::New(chat)) = press(&mut app, KeyCode::Enter) else {
+                panic!("nothing is started");
+            };
+            let chat = start(&mut app, *chat);
+            end(&mut app, chat, "");
             if codex_is_first {
                 tell(&mut app, Agent::Codex, &ready);
             }
-            hear(&mut app, news);
+            hear(&mut app, new(folder, later));
             for _ in 0..2 {
                 if !codex_is_first {
                     tell(&mut app, Agent::Codex, &ready);
@@ -2965,16 +3652,14 @@ mod tests {
             tell(&mut app, Agent::Codex, &ready);
             app.counts[3]
         };
-        let before = SystemTime::now() - Duration::from_secs(5);
-        let after = SystemTime::now() + Duration::from_secs(60);
         for codex_is_first in [true, false] {
             // The old one is open in another window.
-            let count = |agent, news| left(agent, codex_is_first, news);
-            assert_eq!(count(Agent::Codex, new(folder, before)), 1);
+            let count = |agent, folder, later| closed(agent, codex_is_first, folder, later);
+            assert_eq!(count(Agent::Codex, folder, 0), 1);
             // These have been started in other windows.
-            assert_eq!(count(Agent::Codex, new(HERE, before)), 2);
-            assert_eq!(count(Agent::Codex, new(folder, after)), 2);
-            assert_eq!(count(Agent::Claude, new(folder, before)), 2);
+            assert_eq!(count(Agent::Codex, HERE, 0), 2);
+            assert_eq!(count(Agent::Codex, folder, 60), 2);
+            assert_eq!(count(Agent::Claude, folder, 0), 2);
         }
     }
 
@@ -3074,7 +3759,7 @@ mod tests {
                 ("read", title(&item))
             }
             News::Gone((_, id)) => ("gone", id),
-            News::End | News::Statuses(..) | News::Failed(_) => panic!("not about the logs"),
+            _ => panic!("not about the logs"),
         };
         news.try_iter().map(report).collect()
     }
@@ -3198,12 +3883,18 @@ mod tests {
     fn waits_until_the_keys_are_quiet() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        let left = |quiet: &Quiet, ms| quiet.left(at(ms)).as_millis();
-        let see = |quiet: &mut Quiet, code, kind, ms| {
-            let key = KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind);
+        // How long it still takes if nothing else is pressed.
+        let left = |quiet: &Quiet, ms| (ms..).find(|ms| quiet.is_over(at(*ms))).unwrap() - ms;
+        let see = |quiet: &mut Quiet, is_enter, is_down, ms| {
+            let key = Key {
+                hot: None,
+                place: 0,
+                is_enter,
+                is_down,
+            };
             quiet.see(key, at(ms));
         };
-        let (enter, press, release) = (KeyCode::Enter, KeyEventKind::Press, KeyEventKind::Release);
+        let (enter, press, release) = (true, true, false);
 
         // One Enter.
         let mut quiet = Quiet::new(true, start);
@@ -3217,9 +3908,9 @@ mod tests {
         see(&mut quiet, enter, release, 280);
         assert_eq!(left(&quiet, 280), 220);
         // Something else is pressed. It does not matter when it is let go of.
-        see(&mut quiet, KeyCode::Down, press, 400);
+        see(&mut quiet, false, press, 400);
         assert_eq!(left(&quiet, 400), 300);
-        see(&mut quiet, KeyCode::Down, release, 500);
+        see(&mut quiet, false, release, 500);
         assert_eq!(left(&quiet, 500), 200);
         // Someone keeps pressing.
         see(&mut quiet, enter, press, 950);
@@ -3229,8 +3920,12 @@ mod tests {
         // The question has been answered by the agent, Enter is up again.
         assert_eq!(left(&Quiet::new(false, start), 0), 300);
         let mut app = mock_up();
-        for (kind, is_down) in [(press, true), (release, false)] {
-            app.key(KeyEvent::new_with_kind(enter, KeyModifiers::NONE, kind));
+        for (kind, is_down) in [(KeyEventKind::Press, true), (KeyEventKind::Release, false)] {
+            app.key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                kind,
+            ));
             assert_eq!(app.enter_is_down, is_down);
         }
     }

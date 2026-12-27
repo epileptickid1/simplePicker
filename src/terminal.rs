@@ -1,0 +1,542 @@
+//! What agents and the terminal say to each other between the text and the keys.
+
+use std::collections::BTreeMap;
+use std::str;
+use std::time::{Duration, Instant};
+
+use crate::{kernels, search};
+
+const ESC: u8 = 0x1b;
+/// A sequence longer than this is not waited for: it is a picture or something else that is of no
+/// interest here.
+const LONGEST: usize = 64 * 1024;
+
+/// Takes back whatever an agent may have asked of the terminal, also in the middle of a sequence.
+/// After it the terminal keeps the old picture for a moment, so that it does not flicker before
+/// there is a new one: `DRAWN` ends that, and agents do it too.
+pub const RESET: &str = concat!(
+    "\x18\x1b[?2026h",
+    // The keyboard protocol of kitty, separately for both screens. Leaving the alternate one
+    // moves the cursor to where it was saved, even if this is the main one already.
+    "\x1b[<99u\x1b7\x1b[?1049l\x1b[<99u\x1b[>4m",
+    "\x1b[?1;5;9;66;1000;1002;1003;1004;1005;1006;1015;1016;2004;2031;2048;9001l",
+    "\x1b[?7;25;1007h\x1b>\x1b[4l\x1b[0 q\x1b]9;4;0;0\x07",
+    // The whole screen scrolls. This moves the cursor too.
+    "\x1b7\x1b[r\x1b8\x1b[m\x1b(B\x0f",
+);
+pub const DRAWN: &str = "\x1b[?2026l";
+
+/// The length of the escape sequence these bytes start with. `None` if it goes on after them.
+fn sequence(bytes: &[u8]) -> Option<usize> {
+    let end = |is_end: fn(&u8) -> bool| bytes[2..].iter().position(is_end).map(|end| end + 3);
+    match bytes.get(1)? {
+        b'[' => end(|b| matches!(b, 0x40..=0x7e)),
+        b']' | b'P' | b'X' | b'^' | b'_' => {
+            let end = end(|b| matches!(*b, 0x07 | ESC))?;
+            match bytes[end - 1] {
+                // The second byte of the end.
+                ESC => bytes.get(end).map(|_| end + 1),
+                _ => Some(end),
+            }
+        }
+        b' '..=b'/' => end(|b| matches!(b, 0x30..=0x7e)),
+        _ => Some(2),
+    }
+}
+
+/// What an agent has asked of the terminal. When its chat comes back to the screen, the terminal
+/// is told all of it again.
+#[derive(Default)]
+pub struct Asked {
+    /// The beginning of a sequence that was cut.
+    cut: Vec<u8>,
+    is_alternate: bool,
+    modes: BTreeMap<u16, bool>,
+    /// What the keyboard is to report, for the main and for the alternate screen. The last one
+    /// counts. <https://sw.kovidgoyal.net/kitty/keyboard-protocol/>
+    keyboard: [Vec<u16>; 2],
+    /// The last ones of their kind: the keypad, `modifyOtherKeys`, the shape of the cursor,
+    /// the title and the progress.
+    last: [Vec<u8>; 5],
+}
+
+impl Asked {
+    /// Looks through what the agent draws. Returns the answers to questions that every terminal
+    /// answers: a hidden chat has none.
+    pub fn see(&mut self, drawn: &[u8]) -> Vec<u8> {
+        let mut answers = Vec::new();
+        let joined;
+        let mut rest = drawn;
+        if !self.cut.is_empty() {
+            joined = [&self.cut, drawn].concat();
+            self.cut.clear();
+            rest = &joined;
+        }
+        while let Some(start) = kernels::find_byte(rest, ESC) {
+            rest = &rest[start..];
+            let Some(len) = sequence(rest) else {
+                if rest.len() < LONGEST {
+                    self.cut = rest.to_vec();
+                    break;
+                }
+                rest = &rest[1..];
+                continue;
+            };
+            let (sequence, after) = rest.split_at(len);
+            answers.extend(self.learn(sequence));
+            rest = after;
+        }
+        answers
+    }
+
+    fn learn(&mut self, sequence: &[u8]) -> &'static [u8] {
+        let number = |text: &[u8]| str::from_utf8(text).ok()?.parse::<u16>().ok();
+        let keyboard = &mut self.keyboard[usize::from(self.is_alternate)];
+        let last = match sequence {
+            [ESC, b'[', b'?', modes @ .., end @ (b'h' | b'l')] => {
+                let is_on = *end == b'h';
+                for mode in modes.split(|b| *b == b';').filter_map(number) {
+                    match mode {
+                        47 | 1047 | 1049 => self.is_alternate = is_on,
+                        // It is over as soon as a picture is complete.
+                        2026 => {}
+                        _ => drop(self.modes.insert(mode, is_on)),
+                    }
+                }
+                return b"";
+            }
+            [ESC, b'[', b'>', flags @ .., b'u'] => {
+                keyboard.push(number(flags).unwrap_or(0));
+                return b"";
+            }
+            [ESC, b'[', b'<', count @ .., b'u'] => {
+                let left = keyboard.len();
+                keyboard.truncate(left.saturating_sub(number(count).unwrap_or(1).into()));
+                return b"";
+            }
+            [ESC, b'[', b'=', flags @ .., b'u'] => {
+                let mut parts = flags.split(|b| *b == b';');
+                let flags = parts.next().and_then(number).unwrap_or(0);
+                let now = keyboard.pop().unwrap_or(0);
+                keyboard.push(match parts.next().and_then(number) {
+                    Some(2) => now | flags,
+                    Some(3) => now & !flags,
+                    _ => flags,
+                });
+                return b"";
+            }
+            // The place of the cursor. The console asks for it after every change of the size,
+            // and until it is told the agent stands still.
+            b"\x1b[6n" => return b"\x1b[1;1R",
+            // What kind of a terminal it is.
+            b"\x1b[c" | b"\x1b[0c" => return b"\x1b[?61;22c",
+            b"\x1bc" => {
+                *self = Self::default();
+                return b"";
+            }
+            [ESC, b'=' | b'>'] => 0,
+            [ESC, b'[', b'>', b'4', .., b'm'] => 1,
+            [ESC, b'[', .., b' ', b'q'] => 2,
+            [ESC, b']', b'0' | b'2', b';', ..] => 3,
+            [ESC, b']', b'9', b';', b'4', b';', ..] => 4,
+            _ => return b"",
+        };
+        self.last[last] = sequence.to_vec();
+        b""
+    }
+
+    /// Tells it to the terminal, whatever is there now. After it the screen is empty, and the agent
+    /// has to draw.
+    pub fn again(&self) -> Vec<u8> {
+        let [main, alternate] = &self.keyboard;
+        let keyboard = |flags: &[u16]| -> String {
+            let push = |flags| format!("\x1b[>{flags}u");
+            flags.iter().map(push).collect()
+        };
+        let mut all = RESET.to_owned() + &keyboard(main);
+        if self.is_alternate {
+            all += "\x1b[?1049h";
+            all += &keyboard(alternate);
+        }
+        // Not `2J`: Windows Terminal would keep a copy of the old screen each time.
+        all += "\x1b[H\x1b[J";
+        for (mode, is_on) in &self.modes {
+            all += &format!("\x1b[?{mode}{}", if *is_on { 'h' } else { 'l' });
+        }
+        // The end of the last one is still to come.
+        [all.into_bytes(), self.last.concat(), self.cut.clone()].concat()
+    }
+}
+
+/// The keys that belong to simplePicker everywhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotKey {
+    /// `Alt+1` … `Alt+0`, the last one is the tenth.
+    Chat(u8),
+    /// The key before `1` together with `Alt`, or `F12`.
+    List,
+}
+
+/// `place` is the number of the key on the keyboard, whatever the layout. AltGr is not `Alt`.
+pub fn hot_key(place: u32, alt: bool, others: bool) -> Option<HotKey> {
+    match (place, alt, others) {
+        (2..=11, true, false) => Some(HotKey::Chat(place as u8 - 1)),
+        (41, true, false) | (88, false, false) => Some(HotKey::List),
+        _ => None,
+    }
+}
+
+/// Tells a new press of a hot key from one that is held down: otherwise the list and the chat would
+/// take turns.
+#[derive(Default)]
+pub struct Held(Option<(u32, Instant)>);
+
+impl Held {
+    /// The key on this place is down. Returns whether this is a new press.
+    pub fn press(&mut self, place: u32, now: Instant) -> bool {
+        // Not every terminal tells when a key is let go of. But a held one is repeated: after half
+        // a second for the first time and then many times in a second.
+        const FIRST: Duration = Duration::from_millis(600);
+        const NEXT: Duration = Duration::from_millis(100);
+        let is_held = matches!(self.0, Some((held, until)) if held == place && now < until);
+        self.0 = Some((place, now + if is_held { NEXT } else { FIRST }));
+        !is_held
+    }
+
+    pub fn release(&mut self, place: u32) {
+        self.0 = self.0.filter(|(held, _)| *held != place);
+    }
+}
+
+/// What a record of the console says about the other keys: whether there is `Alt`, and whether
+/// there is `Ctrl` or `Shift`.
+pub fn modifiers(state: u32) -> (bool, bool) {
+    (state & 0x3 != 0, state & 0x1c != 0)
+}
+
+/// What the terminal sends for the agent, one sequence or a text between two.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Input<'a> {
+    Key(Key, &'a str),
+    /// A text that was pasted, the mouse, an answer to the agent.
+    Other(&'a str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key {
+    pub hot: Option<HotKey>,
+    /// See `hot_key`, zero if it is not known.
+    pub place: u32,
+    pub is_enter: bool,
+    pub is_down: bool,
+}
+
+/// Takes the next part of the input. `None` if there is nothing or only the beginning of one.
+pub fn next<'a>(input: &mut &'a str) -> Option<Input<'a>> {
+    let len = match input.find('\x1b') {
+        _ if input.is_empty() => return None,
+        // Alt and a letter outside of ASCII is more than two bytes.
+        Some(0) => match input.chars().nth(1) {
+            Some(c) if !c.is_ascii() => 1 + c.len_utf8(),
+            _ => sequence(input.as_bytes())?,
+        },
+        Some(text) => text,
+        None => input.len(),
+    };
+    let (part, rest) = input.split_at(len);
+    *input = rest;
+    Some(match key(part) {
+        Some(key) => Input::Key(key, part),
+        None => Input::Other(part),
+    })
+}
+
+/// The place of the key with this letter. On an English keyboard, or on a Russian one.
+fn place(letter: char) -> u32 {
+    let digit = "1234567890".find(letter);
+    match search::latin_key(letter) {
+        '`' => 41,
+        _ => digit.map_or(0, |n| n as u32 + 2),
+    }
+}
+
+/// Terminals report keys in one of two ways: as Windows does, or, if the agent has asked for it,
+/// as kitty does. Both tell the place of a key.
+fn key(sequence: &str) -> Option<Key> {
+    // Old terminals know neither, there only the letter is known.
+    if let Some(Ok(letter)) = sequence.strip_prefix('\x1b').map(str::parse) {
+        let place = place(letter);
+        let hot = hot_key(place, true, false)?;
+        return Some(Key {
+            hot: Some(hot),
+            place,
+            is_enter: false,
+            is_down: true,
+        });
+    }
+    let body = sequence.strip_prefix("\x1b[")?;
+    let end = body.chars().next_back()?;
+    // Fields of numbers, an empty number is left out.
+    let mut fields = body[..body.len() - end.len_utf8()]
+        .split(';')
+        .map(|field| field.split(':').map(|number| number.parse::<u32>().ok()));
+    let mut field = || fields.next().map(Iterator::collect::<Vec<_>>);
+    // <https://github.com/microsoft/terminal/blob/main/doc/specs/%234999%20-%20Improved%20keyboard%20handling%20in%20Conpty.md>
+    if end == '_' {
+        let mut number = || field()?.first().copied()?;
+        let (code, place, _letter) = (number()?, number()?, number()?);
+        let (is_down, state) = (number()? != 0, number()?);
+        let (alt, others) = modifiers(state);
+        return Some(Key {
+            hot: hot_key(place, alt, others),
+            place,
+            is_enter: code == 13,
+            is_down,
+        });
+    }
+    let codes = field()?;
+    let number = |fields: &[Option<u32>], n: usize| fields.get(n).copied().flatten();
+    let code = number(&codes, 0)?;
+    let place = match end {
+        'u' => {
+            // The third one is the letter on the same place of an English keyboard.
+            place(char::from_u32(number(&codes, 2).unwrap_or(code))?)
+        }
+        '~' if code == 24 => 88,
+        _ => return None,
+    };
+    let state = field().unwrap_or_default();
+    // The first two bits after subtracting one are Shift and Alt, after six more there are only
+    // Caps Lock and Num Lock.
+    let modifiers = number(&state, 0).unwrap_or(1).saturating_sub(1) & 0x3f;
+    Some(Key {
+        hot: hot_key(place, modifiers & 2 != 0, modifiers & !2 != 0),
+        place,
+        is_enter: end == 'u' && code == 13,
+        // One is a press, two is a repeated one.
+        is_down: number(&state, 1) != Some(3),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes).replace('\x1b', "^")
+    }
+
+    /// What is told to the terminal again after an agent has drawn this.
+    fn again(drawn: &str) -> String {
+        let mut asked = Asked::default();
+        assert_eq!(text(&asked.see(drawn.as_bytes())), "");
+        // It does not matter where the pieces end.
+        let mut slowly = Asked::default();
+        for byte in drawn.bytes() {
+            slowly.see(&[byte]);
+        }
+        let again = text(&asked.again());
+        assert_eq!(again, text(&slowly.again()));
+        let reset = text(RESET.as_bytes());
+        again.strip_prefix(&reset).unwrap().to_owned()
+    }
+
+    #[test]
+    fn remembers_what_the_agent_has_asked_for() {
+        assert_eq!(again("just a text, привіт"), "^[H^[J");
+        // Like Claude Code: it asks for the keys on both screens.
+        assert_eq!(
+            again(
+                "\x1b[?9001h\x1b[?1004h\x1b[?2004h\x1b[<u\x1b[>5u\x1b[>4;2m\x1b[?1049h\x1b[<u\
+                \x1b[>5u\x1b[?1000;1006h\x1b[?25l\x1b[?2026htext\x1b[?2026l\x1b]0;one\x07"
+            ),
+            "^[>5u^[?1049h^[>5u^[H^[J^[?25l^[?1000h^[?1004h^[?1006h^[?2004h^[?9001h\
+            ^[>4;2m^]0;one\x07"
+        );
+        // The rest of a sequence that was cut comes after this.
+        assert_eq!(again("text\x1b[38;2;1"), "^[H^[J^[38;2;1");
+        // Only the last one of a kind counts.
+        assert_eq!(
+            again(
+                "\x1b]0;one\x1b\\\x1b]2;два\x1b\\\x1b]9;4;3;0\x07\x1b[2 q\x1b[6 q\x1b=\x1b>\
+                \x1b[?25l\x1b[?25h"
+            ),
+            "^[H^[J^[?25h^>^[6 q^]2;два^\\^]9;4;3;0\x07"
+        );
+    }
+
+    #[test]
+    fn follows_the_levels_of_the_keyboard() {
+        for (drawn, keyboard) in [
+            ("\x1b[>1u\x1b[>5u", "^[>1u^[>5u"),
+            ("\x1b[>1u\x1b[>5u\x1b[<u", "^[>1u"),
+            ("\x1b[>1u\x1b[>5u\x1b[<9u", ""),
+            ("\x1b[>1u\x1b[=4;2u", "^[>5u"),
+            ("\x1b[>7u\x1b[=2;3u", "^[>5u"),
+            ("\x1b[>1u\x1b[=8u", "^[>8u"),
+            // After the alternate screen the level of the main one is back.
+            ("\x1b[>1u\x1b[?1049h\x1b[>5u\x1b[?1049l", "^[>1u"),
+            ("\x1b[>1u\x1b[?1049h\x1bc", ""),
+        ] {
+            assert_eq!(again(drawn), format!("{keyboard}^[H^[J"), "{drawn:?}");
+        }
+    }
+
+    #[test]
+    fn answers_only_what_a_terminal_would() {
+        let mut asked = Asked::default();
+        assert_eq!(asked.see(b"text\x1b[6"), b"");
+        assert_eq!(asked.see(b"n\x1b[c\x1b[5m"), b"\x1b[1;1R\x1b[?61;22c");
+        assert_eq!(asked.see(b"\x1b]11;?\x07\x1b[?6n\x1b[>c"), b"");
+    }
+
+    #[test]
+    fn does_not_keep_long_pictures() {
+        let mut asked = Asked::default();
+        asked.see(b"\x1bPq");
+        for _ in 0..100 {
+            asked.see(&[b'~'; 1000]);
+        }
+        assert!(asked.cut.len() < LONGEST);
+        asked.see(b"\x1b\\\x1b[?25l");
+        assert!(text(&asked.again()).ends_with("^[H^[J^[?25l"));
+    }
+
+    #[test]
+    fn a_reset_takes_everything_back() {
+        // Everything is off then, except for the modes that are on by themselves.
+        let mut asked = Asked::default();
+        asked.see(b"\x1b[>5u\x1b[?1049h\x1b[>5u\x1b[?1;25;1000;1006;2004h\x1b[?7l\x1b[6 q");
+        asked.see(RESET.as_bytes());
+        assert!(!asked.is_alternate);
+        assert!(asked.keyboard.iter().all(Vec::is_empty));
+        let on: Vec<_> = asked.modes.iter().filter(|(_, is_on)| **is_on).collect();
+        assert_eq!(on, [(&7, &true), (&25, &true), (&1007, &true)]);
+    }
+
+    fn keys(mut input: &str) -> Vec<Input<'_>> {
+        let parts = std::iter::from_fn(|| next(&mut input)).collect();
+        assert_eq!(input, "");
+        parts
+    }
+
+    fn hot(input: &str) -> Option<HotKey> {
+        match keys(input)[..] {
+            [Input::Key(key, _)] => key.hot,
+            _ => panic!("{input:?} is not a key"),
+        }
+    }
+
+    #[test]
+    fn finds_hot_keys_by_their_place() {
+        use HotKey::{Chat, List};
+        for (input, expected) in [
+            // As Windows reports them: `1`, `0`, `ё`, the same in an English and in a Ukrainian
+            // layout, F12.
+            ("\x1b[49;2;49;1;2;1_", Some(Chat(1))),
+            ("\x1b[48;11;48;1;1;1_", Some(Chat(10))),
+            ("\x1b[192;41;1105;1;2;1_", Some(List)),
+            ("\x1b[192;41;96;1;2;1_", Some(List)),
+            ("\x1b[192;41;39;1;34;1_", Some(List)),
+            ("\x1b[123;88;0;1;0;1_", Some(List)),
+            // Without Alt, with Shift, with AltGr, and `'` on its own place.
+            ("\x1b[49;2;49;1;0;1_", None),
+            ("\x1b[49;2;33;1;18;1_", None),
+            ("\x1b[49;2;185;1;9;1_", None),
+            ("\x1b[222;40;39;1;2;1_", None),
+            ("\x1b[123;88;0;1;16;1_", None),
+            // As kitty reports them.
+            ("\x1b[49;3u", Some(Chat(1))),
+            ("\x1b[48;3:1u", Some(Chat(10))),
+            ("\x1b[38::49;3u", Some(Chat(1))),
+            ("\x1b[96;3u", Some(List)),
+            ("\x1b[1105::96;3u", Some(List)),
+            ("\x1b[39::96;131u", Some(List)),
+            ("\x1b[24~", Some(List)),
+            ("\x1b[24;1:1~", Some(List)),
+            // As old terminals report them.
+            ("\x1b1", Some(Chat(1))),
+            ("\x1b0", Some(Chat(10))),
+            ("\x1b`", Some(List)),
+            ("\x1bё", Some(List)),
+            ("\x1b[39;3u", None),
+            ("\x1b[49;4u", None),
+            ("\x1b[49;7u", None),
+            ("\x1b[49u", None),
+            ("\x1b[24;2~", None),
+        ] {
+            assert_eq!(hot(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_held_key_is_one_press() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut held = Held::default();
+        assert!(held.press(41, at(0)));
+        for repeated in (500..1000).step_by(33) {
+            assert!(!held.press(41, at(repeated)));
+        }
+        assert!(held.press(2, at(1010)), "another key");
+        held.release(41);
+        assert!(!held.press(2, at(1020)));
+        held.release(2);
+        assert!(held.press(2, at(1030)));
+        // Nobody has told that it was let go of.
+        assert!(held.press(2, at(1700)));
+        assert!(!held.press(2, at(2000)));
+        assert!(
+            held.press(2, at(2200)),
+            "a held key would be repeated sooner"
+        );
+    }
+
+    #[test]
+    fn tells_presses_from_releases() {
+        let key = |input| match keys(input)[..] {
+            [Input::Key(key, _)] => (key.is_enter, key.is_down),
+            _ => panic!("{input:?} is not a key"),
+        };
+        assert_eq!(key("\x1b[13;28;13;1;0;1_"), (true, true));
+        assert_eq!(key("\x1b[13;28;13;0;0;1_"), (true, false));
+        assert_eq!(key("\x1b[13;1:2u"), (true, true));
+        assert_eq!(key("\x1b[13;1:3u"), (true, false));
+        assert_eq!(key("\x1b[65;30;97;1;0;1_"), (false, true));
+    }
+
+    #[test]
+    fn leaves_everything_else_as_it_is() {
+        use Input::Other;
+        assert_eq!(
+            keys("\x1b[200~привіт\x1b[201~\x1b[<64;20;10M\x1b[1;1R\x1b]11;rgb:1/2/3\x1b\\"),
+            [
+                Other("\x1b[200~"),
+                Other("привіт"),
+                Other("\x1b[201~"),
+                Other("\x1b[<64;20;10M"),
+                Other("\x1b[1;1R"),
+                Other("\x1b]11;rgb:1/2/3\x1b\\"),
+            ]
+        );
+        assert_eq!(
+            keys("\x1bї\x1b[Ax"),
+            [Other("\x1bї"), Other("\x1b[A"), Other("x")]
+        );
+        // Not everything that ends like a key is one.
+        assert_eq!(keys("\x1b[_\x1b[3~"), [Other("\x1b[_"), Other("\x1b[3~")]);
+    }
+
+    #[test]
+    fn waits_for_the_end_of_a_sequence() {
+        for start in ["\x1b", "\x1b[49;2", "\x1b]11;rgb", "\x1b]11;x\x1b"] {
+            let mut input = start;
+            assert_eq!(next(&mut input), None);
+            assert_eq!(input, start);
+        }
+        let mut input = "text\x1b[1";
+        assert_eq!(next(&mut input), Some(Input::Other("text")));
+        assert_eq!(next(&mut input), None);
+        assert_eq!(input, "\x1b[1");
+    }
+}

@@ -67,6 +67,8 @@ pub struct Open {
     /// It waits for you, but no program has it open. Claude Code lists such background sessions
     /// too, for example after the computer was turned off.
     pub asleep: bool,
+    /// The program that has it open, if the agent tells.
+    pub process: Option<u32>,
 }
 
 impl Open {
@@ -90,7 +92,7 @@ impl Open {
         Self {
             status: Some(status),
             reason: (!reasons.is_empty()).then(|| reasons.join(", ")),
-            asleep: false,
+            ..Self::default()
         }
     }
 }
@@ -175,7 +177,8 @@ fn state_files(claude: &Path) -> Option<Vec<(PathBuf, SystemTime)>> {
     Some(files)
 }
 
-fn ask(agent: Agent, roots: &Roots) -> Report {
+/// Asks an agent once.
+pub fn ask(agent: Agent, roots: &Roots) -> Report {
     let open = match agent {
         Agent::Claude => launch::program(agent).and_then(|program| claude(&program, PATIENCE)),
         Agent::Codex => codex(&roots.codex, PATIENCE, &CODEX_CHANGED),
@@ -227,6 +230,7 @@ fn claude_sessions(report: &Value) -> Option<HashMap<String, Open>> {
             status,
             reason,
             asleep: status == Some(Status::Ready) && session["pid"].is_null(),
+            process: number(&session["pid"]),
         };
         Some((id, open))
     };
@@ -310,7 +314,7 @@ fn codex_session(status: &Value) -> Option<Open> {
     Some(Open {
         status,
         reason,
-        asleep: false,
+        ..Open::default()
     })
 }
 
@@ -516,7 +520,8 @@ fn kimi(root: &Path) -> HashMap<String, Open> {
             .to_owned();
         let holder: Value = serde_json::from_slice(&fs::read(&lock).ok()?).ok()?;
         let since = UNIX_EPOCH + Duration::from_millis(holder["startedAt"].as_u64()?);
-        if !is_running(holder["pid"].as_u64()?.try_into().ok()?, since) {
+        let process = number(&holder["pid"])?;
+        if !is_running(process, since) {
             return None;
         }
         let turns = kimi::wires(root, &id).into_iter();
@@ -525,7 +530,11 @@ fn kimi(root: &Path) -> HashMap<String, Open> {
         // Subagents ask too.
         let mut questions = main.questions;
         questions.extend(turns.flat_map(|turn| turn.questions));
-        Some((id, Open::new(!main.is_over, &questions)))
+        let open = Open {
+            process: Some(process),
+            ..Open::new(!main.is_over, &questions)
+        };
+        Some((id, open))
     };
     let locks = fs::read_dir(root.join("locks").join("sessions"));
     let locks = locks.into_iter().flatten().flatten();
@@ -537,34 +546,37 @@ fn kimi(root: &Path) -> HashMap<String, Open> {
 fn copilot(root: &Path) -> Option<HashMap<String, Open>> {
     let list = fs::read(root.join("open-sessions-state.json")).ok()?;
     let list: Value = serde_json::from_slice(&list).ok()?;
-    let is_open = |id: &str| {
+    let process = |id: &str| {
         let files = fs::read_dir(root.join("session-state").join(id));
-        files.into_iter().flatten().flatten().any(|file| {
+        files.into_iter().flatten().flatten().find_map(|file| {
             let name = file.file_name();
-            let process = name.to_str().and_then(|name| {
-                let process = name.strip_prefix("inuse.")?.strip_suffix(".lock")?;
-                process.parse().ok()
-            });
-            let since = file.metadata().and_then(|about| about.modified());
-            matches!((process, since), (Some(id), Ok(since)) if is_running(id, since))
+            let process = name.to_str()?.strip_prefix("inuse.")?;
+            let process = process.strip_suffix(".lock")?.parse().ok()?;
+            let since = file.metadata().and_then(|about| about.modified()).ok()?;
+            is_running(process, since).then_some(process)
         })
     };
     let open = |(id, about): (&String, &Value)| {
         // The ID becomes a part of a path.
         let is_id = id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
-        if !is_id || !is_open(id) {
-            return None;
-        }
+        let process = Some(is_id.then(|| process(id))??);
         let Some(is_working) = about["working"].as_bool() else {
-            return Some((id.clone(), Open::default()));
+            let open = Open::default();
+            return Some((id.clone(), Open { process, ..open }));
         };
         let questions = match is_working {
             true => copilot::questions(&sources::end(&copilot::log(root, id), LAST_TURN)),
             false => Vec::new(),
         };
-        Some((id.clone(), Open::new(is_working, &questions)))
+        let open = Open::new(is_working, &questions);
+        Some((id.clone(), Open { process, ..open }))
     };
     Some(list.as_object()?.iter().filter_map(open).collect())
+}
+
+/// The number of a process.
+fn number(value: &Value) -> Option<u32> {
+    value.as_u64()?.try_into().ok()
 }
 
 /// Whether this process still runs. One that was started later only has got the same number.
@@ -731,7 +743,7 @@ mod tests {
         Open {
             status: Some(status),
             reason: reason.map(str::to_owned),
-            asleep: false,
+            ..Open::default()
         }
     }
 
@@ -753,32 +765,28 @@ mod tests {
             {"pid": 9, "kind": "interactive", "status": "busy"},
             null,
         ]);
-        let expected = HashMap::from(
-            [
-                ("busy", open(Status::Working, None)),
-                ("idle", open(Status::Ready, None)),
-                ("asks", open(Status::NeedsYou, Some("permission prompt"))),
-                ("works", open(Status::Working, None)),
-                ("loops", open(Status::Working, None)),
-                ("done", open(Status::Ready, None)),
-                ("blocked", open(Status::Ready, None)),
-                (
-                    "no process",
-                    Open {
-                        asleep: true,
-                        ..open(Status::Ready, None)
-                    },
-                ),
-                (
-                    "asks for a tool",
-                    open(Status::NeedsYou, Some("permission prompt")),
-                ),
-                ("goes on", open(Status::Working, None)),
-                ("no process, works", open(Status::Working, None)),
-                ("new", Open::default()),
-            ]
-            .map(|(id, open)| (id.to_owned(), open)),
-        );
+        let asleep = Open {
+            asleep: true,
+            ..open(Status::Ready, None)
+        };
+        let asks = || open(Status::NeedsYou, Some("permission prompt"));
+        let expected = [
+            ("busy", Some(1), open(Status::Working, None)),
+            ("idle", Some(2), open(Status::Ready, None)),
+            ("asks", Some(3), asks()),
+            ("works", Some(4), open(Status::Working, None)),
+            ("loops", Some(5), open(Status::Working, None)),
+            ("done", Some(6), open(Status::Ready, None)),
+            ("blocked", Some(7), open(Status::Ready, None)),
+            ("no process", None, asleep),
+            ("asks for a tool", Some(8), asks()),
+            ("goes on", Some(8), open(Status::Working, None)),
+            ("no process, works", None, open(Status::Working, None)),
+            ("new", Some(8), Open::default()),
+        ];
+        let expected =
+            expected.map(|(id, process, open)| (id.to_owned(), Open { process, ..open }));
+        let expected = HashMap::from(expected);
         assert_eq!(claude_sessions(&report), Some(expected));
         assert_eq!(claude_sessions(&json!([])), Some(HashMap::new()));
         assert_eq!(claude_sessions(&json!({"error": "text"})), None);
@@ -1003,7 +1011,10 @@ mod tests {
             ("done", open(Status::Ready, None)),
             ("no log", open(Status::Working, None)),
         ];
-        let expected = expected.map(|(name, open)| (format!("session_{name}"), open));
+        let expected = expected.map(|(name, open)| {
+            let process = Some(me);
+            (format!("session_{name}"), Open { process, ..open })
+        });
         assert_eq!(kimi(&dir.0), HashMap::from(expected));
         // Nothing is known about the sessions that are not listed.
         let report = ask_kimi(&dir.0);
@@ -1145,7 +1156,8 @@ mod tests {
             fs::write(session.join(format!("inuse.{process}.lock")), "").unwrap();
             fs::write(session.join("events.jsonl"), log).unwrap();
             list.insert(id(n), about);
-            expected.extend(open.map(|open| (id(n), open)));
+            let process = Some(process);
+            expected.extend(open.map(|open| (id(n), Open { process, ..open })));
         }
         // Neither has a folder.
         for other in ["../../secret", "c0b0de00-0000-4000-8000-0000000000ff"] {
