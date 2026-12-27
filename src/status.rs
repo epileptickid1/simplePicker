@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::fs;
+use std::fs::{self, DirEntry};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::os::windows::io::{
@@ -190,8 +190,8 @@ fn answer(agent: Agent, roots: &Roots, claude: Option<&Claude>) -> Report {
         Agent::Codex => codex(&roots.codex, PATIENCE, &CODEX_CHANGED),
         Agent::Copilot => copilot(&roots.copilot),
         Agent::Agy => agy(&roots.agy),
-        // These two tell only about the sessions they are busy with.
-        Agent::Kimi => return Report::partial(kimi(&roots.kimi)),
+        Agent::Kimi => return kimi(&roots.kimi, runs_kimi()),
+        // It tells only about the sessions it is busy with.
         Agent::OpenCode => return Report::partial(opencode(&roots.opencode, "opencode")),
     };
     let mut report = Report {
@@ -658,21 +658,49 @@ fn opencode(file: &Path, program: &str) -> HashMap<String, Open> {
 /// How much of a log to look at for an open question. One question can hold a whole file.
 const LAST_TURN: u64 = 1024 * 1024;
 
-/// Kimi Code locks a session while it is busy with it, also when it waits for you. A few seconds
-/// after the answer the lock is gone, even if the window stays open.
-fn kimi(root: &Path) -> HashMap<String, Open> {
-    let open = |lock: PathBuf| {
+/// Whether some window of Kimi Code is open. Each of them has a pipe. To list the pipes is much
+/// quicker than to look into every session.
+fn runs_kimi() -> bool {
+    let is_kimi = |pipe: DirEntry| {
+        let name = pipe.file_name();
+        name.as_encoded_bytes().starts_with(b"kimi-code-live-")
+    };
+    fs::read_dir(r"\\.\pipe\").map_or(true, |pipes| pipes.flatten().any(is_kimi))
+}
+
+/// Kimi Code notes in each session which windows have it open. It also locks a session while it is
+/// busy with it or waits for you, and a few seconds longer.
+fn kimi(root: &Path, has_windows: bool) -> Report {
+    let files = |folder: PathBuf| fs::read_dir(folder).into_iter().flatten().flatten();
+    // The process that has written this file, if it still runs.
+    let holder = |file: &Path| {
+        let holder: Value = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+        let since = UNIX_EPOCH + Duration::from_millis(holder["startedAt"].as_u64()?);
+        number(&holder["pid"]).filter(|&process| is_running(process, since))
+    };
+    let mut report = Report::default();
+    for (id, folder) in kimi::windows(root) {
+        report.answered |= folder.is_dir();
+        if has_windows {
+            let window = files(folder).find_map(|file| holder(&file.path()));
+            let ready = |process| Open {
+                process: Some(process),
+                ..Open::new(false, &[])
+            };
+            report
+                .open
+                .extend(window.map(|process| (id, ready(process))));
+        } else if report.answered {
+            break;
+        }
+    }
+    let busy = |lock: PathBuf| {
         let id = lock
             .file_name()?
             .to_str()?
             .strip_suffix(".lock")?
             .to_owned();
-        let holder: Value = serde_json::from_slice(&fs::read(&lock).ok()?).ok()?;
-        let since = UNIX_EPOCH + Duration::from_millis(holder["startedAt"].as_u64()?);
-        let process = number(&holder["pid"])?;
-        if !is_running(process, since) {
-            return None;
-        }
+        let process = holder(&lock)?;
         let turns = kimi::wires(root, &id).into_iter();
         let mut turns = turns.map(|wire| kimi::turn(&sources::end(&wire, LAST_TURN)));
         let main = turns.next().unwrap_or_default();
@@ -685,9 +713,13 @@ fn kimi(root: &Path) -> HashMap<String, Open> {
         };
         Some((id, open))
     };
-    let locks = fs::read_dir(root.join("locks").join("sessions"));
-    let locks = locks.into_iter().flatten().flatten();
-    locks.filter_map(|lock| open(lock.path())).collect()
+    let locks = files(root.join("locks").join("sessions"));
+    let busy: Vec<_> = locks.filter_map(|lock| busy(lock.path())).collect();
+    // An older version is at work, it does not tell about its other windows.
+    let is_noted = |(id, _): &(String, Open)| report.open.contains_key(id);
+    report.answered &= busy.iter().all(is_noted);
+    report.open.extend(busy);
+    report
 }
 
 /// GitHub Copilot CLI keeps a list of its open sessions. Each of them also has a file with
@@ -1360,7 +1392,7 @@ mod tests {
     fn asks_kimi() {
         let dir = TempDir::new("status-kimi");
         let locks = dir.0.join("locks").join("sessions");
-        assert_eq!(kimi(&dir.0), HashMap::new());
+        assert_eq!(kimi(&dir.0, true), Report::default());
         fs::create_dir_all(&locks).unwrap();
         let me = std::process::id();
         let session = |name: &str, process: u32, since: SystemTime, logs: &[(&str, &str)]| {
@@ -1412,17 +1444,51 @@ mod tests {
             let process = Some(me);
             (format!("session_{name}"), Open { process, ..open })
         });
-        assert_eq!(kimi(&dir.0), HashMap::from(expected));
-        // Nothing is known about the sessions that are not listed.
-        let report = ask_kimi(&dir.0);
+        // Older versions do not note their windows, so nothing is known about the other sessions.
+        let report = Report::partial(HashMap::from(expected));
+        assert_eq!(kimi(&dir.0, true), report);
+        assert_eq!(kimi(&dir.0, false), report);
         assert_eq!(report.status("session_cut"), None);
-        assert_eq!(report.status("session_works"), Some(Status::Working));
     }
 
-    fn ask_kimi(root: &Path) -> Report {
-        let mut roots = sources::roots(root);
-        roots.kimi = root.to_owned();
-        ask(Agent::Kimi, &roots)
+    #[test]
+    fn sees_the_windows_of_kimi() {
+        let dir = TempDir::new("status-kimi-windows");
+        let me = std::process::id();
+        let now = SystemTime::now();
+        let id = |n: u32| format!("session_c1b0de00-0000-4000-8000-00000000000{n}");
+        let note = |file: PathBuf, since: SystemTime| {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let holder = json!({"version": 1, "pid": me, "startedAt": millis(since) as u64});
+            fs::write(file, holder.to_string()).unwrap();
+        };
+        let session = |n| dir.0.join("sessions").join("project").join(id(n));
+        let window = |n| session(n).join("presence").join(format!("{me}-0a1b.json"));
+        let lock = |n| dir.0.join("locks/sessions").join(format!("{}.lock", id(n)));
+        // One is open, one is busy, one was killed, and one was closed.
+        note(window(1), now);
+        note(window(2), now);
+        note(lock(2), now);
+        note(window(3), now - Duration::from_secs(3600));
+        fs::write(session(3).join("presence").join("broken.json"), "\0\0").unwrap();
+        fs::create_dir_all(session(4).join("presence")).unwrap();
+        // This one was last open in an older version.
+        fs::create_dir_all(session(5)).unwrap();
+        let statuses = |has_windows| {
+            let report = kimi(&dir.0, has_windows);
+            [1, 2, 3, 4, 5].map(|n| report.status(&id(n)))
+        };
+        let [ready, works, closed] = [Status::Ready, Status::Working, Status::Inactive].map(Some);
+        assert_eq!(statuses(true), [ready, works, closed, closed, closed]);
+        assert_eq!(kimi(&dir.0, true).open[&id(1)].process, Some(me));
+        // A session is busy in an older version, which may have more windows.
+        note(lock(5), now);
+        assert_eq!(statuses(true), [ready, works, None, None, works]);
+        assert_eq!(statuses(false), [None, works, None, None, works]);
+        for n in [2, 5] {
+            fs::remove_file(lock(n)).unwrap();
+        }
+        assert_eq!(statuses(false), [closed; 5]);
     }
 
     #[test]

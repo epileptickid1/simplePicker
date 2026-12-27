@@ -449,7 +449,7 @@ impl Chat {
             if session.is_some() || sessions.iter().any(|session| session.is_known) {
                 sessions.retain(|session| session.is_known);
             }
-            // These two tell only about the sessions they are busy with.
+            // These two may tell only about the sessions they are busy with.
             let has_told = matches!(order.agent, Agent::Kimi | Agent::OpenCode)
                 || look.has_told && !sessions.is_empty();
             let is_ready = |session: &Candidate| session.status == Some(Status::Ready);

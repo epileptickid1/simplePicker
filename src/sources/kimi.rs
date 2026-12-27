@@ -12,14 +12,23 @@ use super::memory::{Found, Known};
 use crate::session::{Agent, Details, Log, Session};
 
 pub fn list(root: &Path, known: &mut Known, all: bool) -> Vec<Found> {
-    let states: Vec<_> = super::entries(&root.join("sessions"))
-        .flat_map(|project| super::entries(&project))
-        .filter(|dir| is_id(super::file_name(dir)))
-        .map(|dir| dir.join("state.json"))
-        .collect();
+    let states: Vec<_> = dirs(root).map(|dir| dir.join("state.json")).collect();
     // It is written with each message of yours and at the end of each answer. Nothing between them
     // is of interest here.
     known.sessions(&states, slice::from_ref, &[], all, |state| session(state))
+}
+
+/// The folders of all sessions.
+fn dirs(root: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    super::entries(&root.join("sessions"))
+        .flat_map(|project| super::entries(&project))
+        .filter(|dir| is_id(super::file_name(dir)))
+}
+
+/// The ID of each session and the folder with a file for each window that has it open. The folder
+/// stays when they are closed. Older versions do not make it.
+pub fn windows(root: &Path) -> impl Iterator<Item = (String, PathBuf)> + use<> {
+    dirs(root).map(|dir| (super::file_name(&dir).to_owned(), dir.join("presence")))
 }
 
 fn is_id(name: &str) -> bool {
@@ -37,7 +46,7 @@ fn session(state: &Path) -> Option<Session> {
     Some(Session {
         agent: Agent::Kimi,
         id: super::file_name(dir).to_owned(),
-        // There is none if nothing has been said, and for `kimi -p`.
+        // There is none if nothing has been said, and in older versions for `kimi -p`.
         title: super::title(about["title"].as_str()?)?,
         // The folder is written with slashes, the components are joined as Windows does it.
         cwd: Path::new(about["cwd"].as_str()?).components().collect(),

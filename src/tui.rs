@@ -3518,7 +3518,7 @@ mod tests {
         assert!(app.message.as_ref().unwrap().contains("open (working)"));
         press(&mut app, KeyCode::Esc);
 
-        // The agent does not answer. Kimi Code never tells about a window that is only open.
+        // The agent does not answer. OpenCode never tells about a window that is only open.
         app.round += 1;
         press(&mut app, KeyCode::Delete);
         let report = News::Statuses(app.round, Agent::Claude, Report::default());

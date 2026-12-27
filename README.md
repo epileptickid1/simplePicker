@@ -3,7 +3,7 @@
 A terminal picker for the sessions of Claude Code, Codex, agy, Kimi Code, GitHub Copilot CLI and OpenCode: find a chat in any project, see what it is doing, press `Enter` to go on with it. Go back to the list or to another chat at any time, the agent goes on working.
 
 - Searches titles, projects and your own messages, even if you typed in the wrong keyboard layout.
-- Shows which sessions are working, ready or waiting for you. Kimi Code and OpenCode tell it only while they are busy.
+- Shows which sessions are working, ready or waiting for you. OpenCode and older versions of Kimi Code tell it only while they are busy.
 - Keeps the list up to date by itself while chats go on in other windows.
 - Keeps any number of chats open at once and switches between them with one key.
 - Starts a new chat with any installed agent in any folder.
