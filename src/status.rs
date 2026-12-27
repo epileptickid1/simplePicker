@@ -1,6 +1,7 @@
 //! Asks the agents what their open sessions are doing. They are only asked: no agent is started
 //! and nothing is changed.
 
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -24,9 +25,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use tungstenite::{Message, WebSocket};
 
-use crate::launch;
 use crate::session::{Agent, Status};
 use crate::sources::{self, Roots, agy, copilot, kimi, opencode};
+use crate::{console, launch};
 
 pub const AGENTS: [Agent; 6] = [
     Agent::Claude,
@@ -37,8 +38,8 @@ pub const AGENTS: [Agent; 6] = [
     Agent::OpenCode,
 ];
 const EVERY: Duration = Duration::from_secs(2);
-/// Claude Code is asked at least this often even if its files stay the same: a process that was
-/// killed leaves them as they were.
+/// If Claude Code has to be started for an answer, that happens at least this often even if its
+/// files stay the same: a process that was killed leaves them as they were.
 const AT_LEAST_EVERY: Duration = Duration::from_secs(10);
 /// An agent that has not answered by then is not waited for.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -117,13 +118,14 @@ impl Report {
 
 /// Asks an agent every two seconds until the other end of `stop` is dropped.
 pub fn watch(agent: Agent, roots: &Roots, stop: &Receiver<()>, tell: impl Fn(Report)) {
-    let state = || match agent {
-        Agent::Claude => state_files(&roots.claude),
+    let claude = Claude::if_asked(agent);
+    let state = || match &claude {
+        Some(claude) if claude.is_costly.get() => state_files(&roots.claude),
         // Asking is as cheap as looking at files.
         _ => None,
     };
     let work = || {
-        let report = ask(agent, roots);
+        let report = answer(agent, roots, claude.as_ref());
         let is_answered = report.answered;
         tell(report);
         is_answered
@@ -179,8 +181,12 @@ fn state_files(claude: &Path) -> Option<Vec<(PathBuf, SystemTime)>> {
 
 /// Asks an agent once.
 pub fn ask(agent: Agent, roots: &Roots) -> Report {
+    answer(agent, roots, Claude::if_asked(agent).as_ref())
+}
+
+fn answer(agent: Agent, roots: &Roots, claude: Option<&Claude>) -> Report {
     let open = match agent {
-        Agent::Claude => launch::program(agent).and_then(|program| claude(&program, PATIENCE)),
+        Agent::Claude => claude.and_then(|claude| claude.ask(&roots.claude, PATIENCE)),
         Agent::Codex => codex(&roots.codex, PATIENCE, &CODEX_CHANGED),
         Agent::Copilot => copilot(&roots.copilot),
         Agent::Agy => agy(&roots.agy),
@@ -200,6 +206,141 @@ pub fn ask(agent: Agent, roots: &Roots) -> Report {
     report
 }
 
+/// Claude Code as it is installed now.
+///
+/// `claude agents` gets its answer from files. Reading them costs next to nothing, starting
+/// a program does not. But the files are internal, and any version can change what they mean.
+/// So a new version is asked itself until the files have said the same while a session worked.
+struct Claude {
+    program: PathBuf,
+    /// Another one after each update.
+    version: String,
+    /// The file with the last version that simplePicker understands.
+    note: PathBuf,
+    is_understood: Cell<bool>,
+    /// The next answer will probably need a start of the program.
+    is_costly: Cell<bool>,
+}
+
+impl Claude {
+    /// `None` for the other agents and if it is not installed.
+    fn if_asked(agent: Agent) -> Option<Self> {
+        if agent != Agent::Claude {
+            return None;
+        }
+        Self::new(launch::program(agent)?, console::folder()?.join("claude"))
+    }
+
+    fn new(program: PathBuf, note: PathBuf) -> Option<Self> {
+        let about = fs::metadata(&program).ok()?;
+        let changed = about.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        let version = format!("{} {}", about.len(), changed.as_millis());
+        let is_understood = fs::read_to_string(&note).is_ok_and(|known| known == version);
+        Some(Self {
+            program,
+            version,
+            note,
+            is_understood: Cell::new(is_understood),
+            is_costly: Cell::new(!is_understood),
+        })
+    }
+
+    fn ask(&self, root: &Path, patience: Duration) -> Option<HashMap<String, Open>> {
+        let files = claude_files(root).map(|sessions| claude_sessions(&sessions));
+        self.is_costly
+            .set(files.is_none() || !self.is_understood.get());
+        if !self.is_costly.get() {
+            return files;
+        }
+        let answer = claude(&self.program, patience)?;
+        let works = |open: &Open| open.process.is_some() && open.status == Some(Status::Working);
+        if files.as_ref() == Some(&answer) && answer.values().any(works) {
+            self.is_understood.set(true);
+            self.is_costly.set(false);
+            // If this fails, it is only asked once more.
+            let _ = self.note.parent().map(fs::create_dir_all);
+            let _ = fs::write(&self.note, &self.version);
+        }
+        Some(answer)
+    }
+}
+
+/// The sessions as `claude agents` lists them, from its files: there is one for each running
+/// process and one for each background task. `None` if something in them is unknown.
+fn claude_files(root: &Path) -> Option<Vec<Value>> {
+    let read = |file: PathBuf| serde_json::from_slice::<Value>(&fs::read(file).ok()?).ok();
+    let tasks = fs::read_dir(root.join("jobs"));
+    let tasks = tasks.into_iter().flatten().flatten().filter_map(|task| {
+        let about = read(task.path().join("state.json"))?;
+        Some((task.file_name(), about))
+    });
+    let mut tasks: Vec<_> = tasks.collect();
+    let mut sessions = Vec::new();
+    for file in fs::read_dir(root.join("sessions")).ok()?.flatten() {
+        let name = file.file_name();
+        let process = |name: &str| name.strip_suffix(".json")?.parse().ok();
+        // The other files there are secrets.
+        let Some(process) = name.to_str().and_then(process) else {
+            continue;
+        };
+        let its_start = match started(process) {
+            Err(e) if e.raw_os_error() != Some(ERROR_ACCESS_DENIED) => continue,
+            // It is not known if it runs as an administrator.
+            its_start => its_start.ok(),
+        };
+        let mut session = read(file.path())?;
+        let start = session["procStart"].as_str();
+        let start = start.and_then(|time| Some(time_of_windows(time.parse().ok()?)));
+        // Another program has got the number of one that was killed.
+        let is_other = its_start
+            .zip(start)
+            .is_some_and(|(its, start)| its != start);
+        // A process that waits for a task, and a window whose chat has become a task.
+        let has_no_session = session["spare"] == true || session["parkedJobId"].is_string();
+        if is_other || has_no_session {
+            continue;
+        }
+        // In the first moments there is no status yet.
+        let is_known = matches!(session["kind"].as_str(), Some("interactive" | "bg"))
+            && matches!(
+                session["status"].as_str(),
+                None | Some("busy" | "shell" | "waiting" | "idle")
+            )
+            && session["sessionId"].is_string();
+        if !is_known {
+            return None;
+        }
+        if let Some(task) = session["jobId"].as_str() {
+            let Some(at) = tasks.iter().position(|(name, _)| name == task) else {
+                continue;
+            };
+            let (_, about) = tasks.swap_remove(at);
+            let Some(state) = task_state(&about) else {
+                continue;
+            };
+            session["state"] = state.into();
+        }
+        sessions.push(session);
+    }
+    // Without a process only those are listed that wait for you.
+    let tasks = tasks.iter().map(|(_, about)| about);
+    let blocked = tasks.filter(|task| task["state"] == "blocked");
+    sessions
+        .extend(blocked.map(|task| json!({"sessionId": task["sessionId"], "state": "blocked"})));
+    Some(sessions)
+}
+
+/// What a background task with a process is doing.
+fn task_state(task: &Value) -> Option<&str> {
+    let state = task["state"].as_str()?;
+    Some(match (task["tempo"].as_str(), state) {
+        (Some("active"), _) => "working",
+        (_, "done" | "failed" | "stopped") => state,
+        (Some("blocked"), _) => "blocked",
+        _ => "working",
+    })
+}
+
 fn claude(program: &Path, patience: Duration) -> Option<HashMap<String, Open>> {
     let mut command = Command::new(program);
     command
@@ -209,18 +350,20 @@ fn claude(program: &Path, patience: Duration) -> Option<HashMap<String, Open>> {
         .stderr(Stdio::null());
     let (child, _limit) = start(&mut command, patience).ok()?;
     let output = child.wait_with_output().ok()?;
-    claude_sessions(&serde_json::from_slice(&output.stdout).ok()?)
+    let sessions: Value = serde_json::from_slice(&output.stdout).ok()?;
+    Some(claude_sessions(sessions.as_array()?))
 }
 
 /// <https://code.claude.com/docs/en/agent-view#list-sessions-as-json>
-fn claude_sessions(report: &Value) -> Option<HashMap<String, Open>> {
+fn claude_sessions(sessions: &[Value]) -> HashMap<String, Open> {
     let open = |session: &Value| {
         let id = session["sessionId"].as_str()?.to_owned();
         // The first is about the process, the second about the task of a background session.
         let status = match (session["status"].as_str(), session["state"].as_str()) {
             (Some("waiting"), _) => Some(Status::NeedsYou),
-            // A task can go on without you after a pause, for example in a loop.
-            (Some("busy"), _) | (_, Some("working")) => Some(Status::Working),
+            // A command that runs in the background is a shell, but only in the files. And a task
+            // can go on without you after a pause, for example in a loop.
+            (Some("busy" | "shell"), _) | (_, Some("working")) => Some(Status::Working),
             // An answer that ends with a question makes a task blocked, but it is a whole answer.
             (Some("idle"), _) | (_, Some("blocked")) => Some(Status::Ready),
             _ => None,
@@ -232,12 +375,18 @@ fn claude_sessions(report: &Value) -> Option<HashMap<String, Open>> {
             asleep: status == Some(Status::Ready) && session["pid"].is_null(),
             process: number(&session["pid"]),
         };
-        Some((id, open))
+        let order = (
+            Reverse((open.status, open.asleep)),
+            session["startedAt"].as_u64(),
+        );
+        Some((order, id, open))
     };
-    let mut sessions: Vec<_> = report.as_array()?.iter().filter_map(open).collect();
-    // A session that is open in two windows is listed twice. The last one stays, the most urgent.
-    sessions.sort_by_key(|(_, open)| Reverse((open.status, open.asleep)));
-    Some(sessions.into_iter().collect())
+    let mut sessions: Vec<_> = sessions.iter().filter_map(open).collect();
+    // A session that is open in two windows is listed twice. The last one stays, the most urgent
+    // or the newest.
+    sessions.sort_unstable_by_key(|(order, ..)| *order);
+    let sessions = sessions.into_iter();
+    sessions.map(|(_, id, open)| (id, open)).collect()
 }
 
 /// All Codex windows in terminals share one server. It listens on a socket with a path instead of
@@ -579,14 +728,15 @@ fn number(value: &Value) -> Option<u32> {
     value.as_u64()?.try_into().ok()
 }
 
+/// The process runs, but as an administrator.
+const ERROR_ACCESS_DENIED: i32 = 5;
+
 /// Whether this process still runs. One that was started later only has got the same number.
 fn is_running(process: u32, since: SystemTime) -> bool {
-    const ERROR_ACCESS_DENIED: i32 = 5;
     // The times of files and of processes can differ a little.
     const TOLERANCE: Duration = Duration::from_secs(2);
     match started(process) {
         Ok(started) => started <= since + TOLERANCE,
-        // It runs, but as an administrator.
         Err(e) => e.raw_os_error() == Some(ERROR_ACCESS_DENIED),
     }
 }
@@ -595,8 +745,6 @@ fn is_running(process: u32, since: SystemTime) -> bool {
 fn started(process: u32) -> io::Result<SystemTime> {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
-    // From 1601 to 1970, in the units of Windows: 100 nanoseconds.
-    const UNIX_EPOCH_IN_WINDOWS: u64 = 116_444_736_000_000_000;
     // SAFETY: only numbers are passed, the new handle belongs to nobody else. The pointers point
     // to values of the right size.
     unsafe {
@@ -615,9 +763,16 @@ fn started(process: u32) -> io::Result<SystemTime> {
         if code != STILL_ACTIVE {
             return Err(ErrorKind::NotFound.into());
         }
-        let started = times[0].saturating_sub(UNIX_EPOCH_IN_WINDOWS);
-        Ok(UNIX_EPOCH + Duration::from_micros(started / 10))
+        Ok(time_of_windows(times[0]))
     }
+}
+
+/// Windows counts in units of 100 nanoseconds.
+fn time_of_windows(time: u64) -> SystemTime {
+    // From 1601 to 1970.
+    const UNIX_EPOCH_IN_WINDOWS: u64 = 116_444_736_000_000_000;
+    let time = time.saturating_sub(UNIX_EPOCH_IN_WINDOWS);
+    UNIX_EPOCH + Duration::from_micros(time / 10)
 }
 
 /// When the oldest of the running programs whose names begin like this was started.
@@ -823,9 +978,7 @@ mod tests {
         let expected =
             expected.map(|(id, process, open)| (id.to_owned(), Open { process, ..open }));
         let expected = HashMap::from(expected);
-        assert_eq!(claude_sessions(&report), Some(expected));
-        assert_eq!(claude_sessions(&json!([])), Some(HashMap::new()));
-        assert_eq!(claude_sessions(&json!({"error": "text"})), None);
+        assert_eq!(claude_sessions(report.as_array().unwrap()), expected);
     }
 
     #[test]
@@ -837,9 +990,9 @@ mod tests {
             ("waiting", "idle", Status::NeedsYou),
         ] {
             for report in [[one, other], [other, one]] {
-                let report = json!(report.map(window));
-                let open = claude_sessions(&report).unwrap();
-                assert_eq!(open["both"].status, Some(expected), "{report}");
+                let report = report.map(window);
+                let open = claude_sessions(&report);
+                assert_eq!(open["both"].status, Some(expected), "{report:?}");
             }
         }
     }
@@ -848,9 +1001,8 @@ mod tests {
     fn a_window_counts_more_than_a_sleeping_session() {
         let window = json!({"pid": 1, "sessionId": "both", "status": "idle"});
         let asleep = json!({"sessionId": "both", "state": "blocked"});
-        for report in [[&window, &asleep], [&asleep, &window]] {
-            let open = claude_sessions(&json!(report)).unwrap();
-            assert!(!open["both"].asleep);
+        for report in [[window.clone(), asleep.clone()], [asleep, window]] {
+            assert!(!claude_sessions(&report)["both"].asleep);
         }
     }
 
@@ -863,6 +1015,14 @@ mod tests {
         let ready = open(Status::Ready, None);
         report.open.insert("ready".to_owned(), ready);
         assert_eq!(report.status("ready"), Some(Status::Ready));
+    }
+
+    #[test]
+    fn takes_the_newest_of_two_equal_windows() {
+        let window = |n| json!({"pid": n, "startedAt": n, "sessionId": "both", "status": "idle"});
+        for report in [[window(1), window(2)], [window(2), window(1)]] {
+            assert_eq!(claude_sessions(&report)["both"].process, Some(2));
+        }
     }
 
     /// A program for a test: a batch file.
@@ -885,7 +1045,182 @@ mod tests {
         // An older version, a warning before the report, a program that cannot start.
         assert_eq!(ask("echo unknown command>&2& exit /b 1"), None);
         assert_eq!(ask("echo Warning& echo []"), None);
+        assert_eq!(ask("echo {}"), None);
+        assert_eq!(ask("echo []"), Some(HashMap::new()));
         assert_eq!(claude(&dir.0.join("gone.cmd"), PATIENCE), None);
+    }
+
+    /// What Claude Code writes about a window. The program that runs in it is this one.
+    fn window(changes: Value) -> Value {
+        let me = std::process::id();
+        let start = started(me).unwrap().duration_since(UNIX_EPOCH).unwrap();
+        // From 1601, in units of 100 nanoseconds.
+        let start = (start.as_micros() + 11_644_473_600_000_000) * 10;
+        let mut window = json!({
+            "pid": me, "procStart": start.to_string(), "kind": "interactive",
+            "sessionId": "one", "status": "idle", "version": "2.1.358",
+        });
+        for (name, value) in changes.as_object().unwrap() {
+            window[name] = value.clone();
+        }
+        window
+    }
+
+    #[test]
+    fn reads_the_files_of_claude() {
+        let dir = TempDir::new("status-claude-files");
+        let (sessions, tasks) = (dir.0.join("sessions"), dir.0.join("jobs"));
+        assert_eq!(claude_files(&dir.0), None);
+        fs::create_dir(&sessions).unwrap();
+        assert_eq!(claude_files(&dir.0), Some(Vec::new()));
+
+        // None of these say anything, and those that are broken do not matter.
+        let mut ended = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        ended.wait().unwrap();
+        fs::write(sessions.join(format!("{}.json", ended.id())), "\0\0").unwrap();
+        fs::write(sessions.join("1.0a.key"), "secret").unwrap();
+        for (name, state) in [
+            ("spare", None),
+            ("broken", Some("\0\0")),
+            ("over", Some(r#"{"sessionId":"over","state":"done"}"#)),
+            ("lost", Some(r#"{"sessionId":"lost","state":"working"}"#)),
+        ] {
+            fs::create_dir_all(tasks.join(name)).unwrap();
+            if let Some(state) = state {
+                fs::write(tasks.join(name).join("state.json"), state).unwrap();
+            }
+        }
+        fs::write(tasks.join("pins.json"), "[]").unwrap();
+        assert_eq!(claude_files(&dir.0), Some(Vec::new()));
+
+        let me = std::process::id();
+        let file = sessions.join(format!("{me}.json"));
+        let look = |about: String| {
+            fs::write(&file, about).unwrap();
+            claude_files(&dir.0).map(|sessions| claude_sessions(&sessions))
+        };
+        let one = |status, reason| {
+            let open = Open {
+                process: Some(me),
+                ..open(status, reason)
+            };
+            Some(HashMap::from([("one".to_owned(), open)]))
+        };
+        let (works, ready) = (one(Status::Working, None), one(Status::Ready, None));
+        let asks = one(Status::NeedsYou, Some("permission prompt"));
+        let just_opened = Open {
+            process: Some(me),
+            ..Open::default()
+        };
+        let just_opened = Some(HashMap::from([("one".to_owned(), just_opened)]));
+        let nothing = Some(HashMap::new());
+        for (changes, expected) in [
+            (json!({}), &ready),
+            (json!({"status": "busy"}), &works),
+            (json!({"status": "shell"}), &works),
+            (
+                json!({"status": "waiting", "waitingFor": "permission prompt"}),
+                &asks,
+            ),
+            (json!({"status": null}), &just_opened),
+            // An older version may not write it.
+            (json!({"procStart": null}), &ready),
+            // This process has only got the number of another one.
+            (json!({"procStart": "134000000000000000"}), &nothing),
+            (json!({"spare": true}), &nothing),
+            (json!({"parkedJobId": "gone"}), &nothing),
+            (json!({"kind": "bg", "jobId": "gone"}), &nothing),
+            (json!({"kind": "bg", "jobId": "spare"}), &nothing),
+            (json!({"status": "dreaming"}), &None),
+            (json!({"kind": "new"}), &None),
+            (json!({"sessionId": null}), &None),
+        ] {
+            assert_eq!(
+                look(window(changes.clone()).to_string()),
+                *expected,
+                "{changes}"
+            );
+        }
+        assert_eq!(look("{".to_owned()), None);
+        assert_eq!(look("[]".to_owned()), None);
+
+        // Background tasks.
+        let state = tasks.join("task").join("state.json");
+        fs::create_dir(tasks.join("task")).unwrap();
+        let task = window(json!({"kind": "bg", "jobId": "task"})).to_string();
+        for (about, expected) in [
+            (json!({"state": "working", "tempo": "active"}), &works),
+            (json!({"state": "done", "tempo": "active"}), &works),
+            (json!({"state": "working", "tempo": "idle"}), &works),
+            (json!({"state": "working"}), &works),
+            (json!({"state": "working", "tempo": "blocked"}), &ready),
+            (json!({"state": "blocked", "tempo": "blocked"}), &ready),
+            (json!({"state": "done", "tempo": "idle"}), &ready),
+            (json!({"state": "failed", "tempo": "blocked"}), &ready),
+            (json!({"state": "stopped"}), &ready),
+            (json!({"tempo": "active"}), &nothing),
+        ] {
+            fs::write(&state, about.to_string()).unwrap();
+            assert_eq!(look(task.clone()), *expected, "{about}");
+        }
+
+        // The process is gone, but the task still waits for you.
+        fs::remove_file(&file).unwrap();
+        let about = json!({"sessionId": "one", "state": "blocked", "tempo": "blocked"});
+        fs::write(&state, about.to_string()).unwrap();
+        let sessions = claude_sessions(&claude_files(&dir.0).unwrap());
+        let asleep = Open {
+            asleep: true,
+            ..open(Status::Ready, None)
+        };
+        assert_eq!(sessions, HashMap::from([("one".to_owned(), asleep)]));
+    }
+
+    #[test]
+    fn asks_a_new_version_of_claude_itself() {
+        let dir = TempDir::new("status-claude-version");
+        fs::create_dir(dir.0.join("sessions")).unwrap();
+        let starts = dir.0.join("starts");
+        let script = r#"echo once>>"%~dp0starts"& type "%~dp0report.json""#;
+        let program = program(&dir, "claude.cmd", script);
+        let note = dir.0.join("new folder").join("claude");
+        let claude = || Claude::new(program.clone(), note.clone()).unwrap();
+        // The status in the files and in the answer of the program, then what is expected:
+        // the status and whether the program had to be started.
+        let ask = |claude: &Claude, in_files: &str, in_answer: &str| {
+            let me = std::process::id();
+            let about = window(json!({"status": in_files})).to_string();
+            fs::write(dir.0.join("sessions").join(format!("{me}.json")), about).unwrap();
+            let report = json!([{"pid": me, "sessionId": "one", "status": in_answer}]);
+            fs::write(dir.0.join("report.json"), report.to_string()).unwrap();
+            let _ = fs::remove_file(&starts);
+            let open = claude.ask(&dir.0, PATIENCE).unwrap();
+            let started = fs::read_to_string(&starts).map_or(0, |starts| starts.lines().count());
+            (open["one"].status.unwrap(), started)
+        };
+        use Status::{NeedsYou, Ready, Working};
+
+        let new = claude();
+        // The same, but nothing works. Then the files are wrong.
+        assert_eq!(ask(&new, "idle", "idle"), (Ready, 1));
+        assert_eq!(ask(&new, "idle", "busy"), (Working, 1));
+        assert_eq!(ask(&new, "busy", "idle"), (Ready, 1));
+        assert!(new.is_costly.get() && !note.exists());
+        assert_eq!(ask(&new, "busy", "busy"), (Working, 1));
+        assert!(!new.is_costly.get());
+        // From now on the files are enough, also after a restart.
+        for claude in [new, claude()] {
+            assert!(!claude.is_costly.get());
+            assert_eq!(ask(&claude, "waiting", "idle"), (NeedsYou, 0));
+            assert_eq!(ask(&claude, "dreaming", "busy"), (Working, 1));
+            assert!(claude.is_costly.get());
+            assert_eq!(ask(&claude, "idle", "busy"), (Ready, 0));
+            assert!(!claude.is_costly.get());
+        }
+        // An update.
+        fs::write(&program, format!("@echo off\r\n{script}\r\nrem 2\r\n")).unwrap();
+        assert!(claude().is_costly.get());
+        assert_eq!(ask(&claude(), "idle", "busy"), (Working, 1));
     }
 
     /// The answer to a question that takes as long as it may and not longer.

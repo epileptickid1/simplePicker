@@ -58,10 +58,11 @@ Each open chat needs about 8 MB on top of the memory of its agent, and no proces
 
 ## Files
 
-`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `KIMI_CODE_HOME`, `COPILOT_HOME`, `XDG_DATA_HOME` and `OPENCODE_DB` are respected. simplePicker itself keeps two things:
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `KIMI_CODE_HOME`, `COPILOT_HOME`, `XDG_DATA_HOME` and `OPENCODE_DB` are respected. simplePicker itself keeps three things:
 
 - the name of the theme in `%APPDATA%\simplePicker\theme`;
-- a copy of `OpenConsole.exe` from your Windows Terminal in `%LOCALAPPDATA%\simplePicker\consoles`, about 1 MB. Chats run in it, and Windows lets only Windows Terminal start the original.
+- a copy of `OpenConsole.exe` from your Windows Terminal in `%LOCALAPPDATA%\simplePicker\consoles`, about 1 MB. Chats run in it, and Windows lets only Windows Terminal start the original;
+- in `%LOCALAPPDATA%\simplePicker\claude`, for which version of Claude Code it can read the statuses from files. After an update it asks `claude agents` until both say the same while a session works.
 
 ## Development
 

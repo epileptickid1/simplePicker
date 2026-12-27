@@ -709,6 +709,15 @@ mod tests {
             }
         }
 
+        /// The number of the console comes as soon as it is known, before or after a picture.
+        fn wait_for_host(&mut self) {
+            while self.host == 0 {
+                if let Message::Started(host) = Message::receive(&mut self.news).unwrap() {
+                    self.host = host;
+                }
+            }
+        }
+
         /// Everything that is drawn until this text is there.
         fn see(&mut self, text: &str) -> String {
             let mut seen = Vec::new();
@@ -745,9 +754,9 @@ mod tests {
     fn the_agent_goes_on_while_its_chat_is_hidden() {
         let dir = TempDir::new("hold-hide");
         let mut held = Held::new(&dir, ECHO, "one");
+        held.wait_for_host();
         held.order(Message::Input(b"one\r".to_vec()));
         held.see("[one]");
-        assert_ne!(held.host, 0);
         held.order(Message::Hide(Said::Sent));
         while held.hear() != Message::Hidden(false) {}
         held.order(Message::Input(b"two\r".to_vec()));

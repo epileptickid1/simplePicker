@@ -1,5 +1,7 @@
 /target/
 /PLAN.md
+/STORY.md
 /.claude/settings.local.json
+/.claude/skills/
 /AGENTS.md
 /CLAUDE.md

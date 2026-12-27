@@ -262,13 +262,18 @@ pub fn host_program() -> Option<PathBuf> {
         .then_some(program)
 }
 
-/// Where the copies of host programs are.
-pub fn copies() -> Option<PathBuf> {
+/// Where simplePicker keeps what it can make again.
+pub fn folder() -> Option<PathBuf> {
     let folder = match env::var_os("LOCALAPPDATA") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
         _ => env::home_dir()?.join("AppData").join("Local"),
     };
-    Some(folder.join("simplePicker").join("consoles"))
+    Some(folder.join("simplePicker"))
+}
+
+/// Where the copies of host programs are.
+pub fn copies() -> Option<PathBuf> {
+    Some(folder()?.join("consoles"))
 }
 
 /// Nobody but Windows Terminal itself may start the host that is installed with it. But everybody
