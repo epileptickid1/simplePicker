@@ -10,26 +10,15 @@ const PAGE: usize = 4096;
 /// A page between two protected ones: a step outside of it crashes the tests.
 struct Page(*mut u8);
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn VirtualAlloc(at: *mut c_void, len: usize, kind: u32, access: u32) -> *mut c_void;
-    fn VirtualProtect(at: *mut c_void, len: usize, access: u32, old: *mut u32) -> i32;
-}
-
 impl Page {
     fn new() -> Self {
-        const RESERVE_AND_COMMIT: u32 = 0x3000;
-        const NO_ACCESS: u32 = 0x01;
-        const READ_WRITE: u32 = 0x04;
         // SAFETY: only the new memory is changed. It is left to the end of the tests.
         unsafe {
-            let start = VirtualAlloc(ptr::null_mut(), 3 * PAGE, RESERVE_AND_COMMIT, READ_WRITE);
-            assert!(!start.is_null());
+            let start = memory(3 * PAGE).cast::<u8>();
             for page in [0, 2] {
-                let page = start.byte_add(page * PAGE);
-                assert_ne!(VirtualProtect(page, PAGE, NO_ACCESS, &mut 0), 0);
+                protect(start.add(page * PAGE).cast(), PAGE);
             }
-            Self(start.cast::<u8>().add(PAGE))
+            Self(start.add(PAGE))
         }
     }
 
@@ -47,6 +36,46 @@ impl Page {
             assert!(page.iter().all(|&b| b == b'Q'));
         }
     }
+}
+
+#[cfg(windows)]
+unsafe fn memory(len: usize) -> *mut c_void {
+    const RESERVE_AND_COMMIT: u32 = 0x3000;
+    const READ_WRITE: u32 = 0x04;
+    // SAFETY: the system chooses a free place.
+    let start = unsafe { VirtualAlloc(ptr::null_mut(), len, RESERVE_AND_COMMIT, READ_WRITE) };
+    assert!(!start.is_null());
+    start
+}
+
+#[cfg(windows)]
+unsafe fn protect(page: *mut c_void, len: usize) {
+    const NO_ACCESS: u32 = 0x01;
+    // SAFETY: the caller owns the page.
+    assert_ne!(unsafe { VirtualProtect(page, len, NO_ACCESS, &mut 0) }, 0);
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn VirtualAlloc(at: *mut c_void, len: usize, kind: u32, access: u32) -> *mut c_void;
+    fn VirtualProtect(at: *mut c_void, len: usize, access: u32, old: *mut u32) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn memory(len: usize) -> *mut c_void {
+    let access = libc::PROT_READ | libc::PROT_WRITE;
+    let kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+    // SAFETY: the system chooses a free place.
+    let start = unsafe { libc::mmap(ptr::null_mut(), len, access, kind, -1, 0) };
+    assert_ne!(start, libc::MAP_FAILED);
+    start
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn protect(page: *mut c_void, len: usize) {
+    // SAFETY: the caller owns the page.
+    assert_eq!(unsafe { libc::mprotect(page, len, libc::PROT_NONE) }, 0);
 }
 
 /// The same numbers every time.

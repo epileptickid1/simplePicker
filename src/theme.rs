@@ -1,11 +1,13 @@
 //! The colors of the screen.
 
 use std::path::{Path, PathBuf};
-use std::{env, fs, io};
+use std::{fs, io};
 
 use ratatui::style::{Color, Style};
 
+use crate::art::Art;
 use crate::session::{Agent, Status};
+use crate::system;
 
 pub struct Theme {
     pub name: &'static str,
@@ -24,6 +26,8 @@ pub struct Theme {
     pub found: Style,
     /// In the order of `Agent`.
     agents: [Color; 6],
+    /// What is behind the list.
+    pub art: Option<Art>,
 }
 
 const fn rgb(color: u32) -> Color {
@@ -34,7 +38,113 @@ const fn on(background: u32, text: u32) -> Style {
     Style::new().fg(rgb(text)).bg(rgb(background))
 }
 
-pub static THEMES: [Theme; 9] = [
+/// Wine, the statuses are shades of red.
+const BORDEAUX: Theme = Theme {
+    name: "bordeaux",
+    base: on(0x2c0c17, 0xf5e1dd),
+    dim: rgb(0xcfa3a5),
+    frame: rgb(0x95485c),
+    message: rgb(0xf2c078),
+    statuses: [rgb(0xffe3dc), rgb(0xffb0a6), rgb(0xf47377), rgb(0xb0606c)],
+    selected: on(0x8a2d48, 0xffffff),
+    found: on(0xf2c078, 0x2c0c17),
+    agents: [
+        rgb(0xe8956d),
+        rgb(0x9fb3d9),
+        rgb(0xc9a3dc),
+        rgb(0xf288ab),
+        rgb(0x8fc4b7),
+        rgb(0xc4bd7c),
+    ],
+    art: None,
+};
+
+/// The statuses are shades of lime.
+const LIME: Theme = Theme {
+    name: "lime",
+    base: on(0x161d0b, 0xeaf6cf),
+    dim: rgb(0xaec384),
+    frame: rgb(0x66822a),
+    message: rgb(0xffd166),
+    statuses: [rgb(0xf8ffdc), rgb(0xb9ea2f), rgb(0x8dba2c), rgb(0x7d9a45)],
+    selected: on(0x456010, 0xffffff),
+    found: on(0xc8f542, 0x161d0b),
+    agents: [
+        rgb(0xf0a56b),
+        rgb(0x86c5e0),
+        rgb(0xc7aee6),
+        rgb(0xf09aa6),
+        rgb(0x6fd3b0),
+        rgb(0xd3dc62),
+    ],
+    art: None,
+};
+
+/// A light one: the sky on a warm day, the selected row is a cloud.
+const CLOUD: Theme = Theme {
+    name: "cloud",
+    base: on(0xc3d6e6, 0x262a38),
+    dim: rgb(0x4c4d5a),
+    frame: rgb(0x8088a0),
+    message: rgb(0x78340b),
+    statuses: [rgb(0x6a180e), rgb(0x145235), rgb(0x1d4e90), rgb(0x5f7188)],
+    selected: on(0xfffaf0, 0x262a38),
+    found: on(0xffd9a0, 0x262a38),
+    agents: [
+        rgb(0x763510),
+        rgb(0x184a80),
+        rgb(0x5b3685),
+        rgb(0x832349),
+        rgb(0x0e5250),
+        rgb(0x424c0d),
+    ],
+    art: None,
+};
+
+/// An evening in the mountains.
+const FOREST: Theme = Theme {
+    name: "forest",
+    base: on(0x10191f, 0xe4ebe4),
+    dim: rgb(0xa9b6b0),
+    frame: rgb(0x60757a),
+    message: rgb(0xf0c674),
+    statuses: [rgb(0xffdf94), rgb(0x9bd67e), rgb(0x86bfe6), rgb(0x7d8d8c)],
+    selected: on(0x2f5a4c, 0xffffff),
+    found: on(0xf0c674, 0x10191f),
+    agents: [
+        rgb(0xf0a47c),
+        rgb(0x93c3ee),
+        rgb(0xcdb0e6),
+        rgb(0xf2a0ae),
+        rgb(0x86d3c4),
+        rgb(0xc2d07e),
+    ],
+    art: None,
+};
+
+/// Far away.
+const SPACE: Theme = Theme {
+    name: "space",
+    base: on(0x0d0e1c, 0xe6e4f5),
+    dim: rgb(0xada9c9),
+    frame: rgb(0x6a6494),
+    message: rgb(0xf5c982),
+    statuses: [rgb(0xf8cf7e), rgb(0x86dfae), rgb(0x93b4ff), rgb(0x8883ad)],
+    selected: on(0x5145a0, 0xffffff),
+    found: on(0xf5c982, 0x0d0e1c),
+    agents: [
+        rgb(0xf5a886),
+        rgb(0x8fc0f7),
+        rgb(0xc9acf7),
+        rgb(0xf49ac4),
+        rgb(0x80d8d8),
+        rgb(0xc3d589),
+    ],
+    art: None,
+};
+
+/// In the order of `Ctrl+T`. A theme with a picture comes after the same one without it.
+pub static THEMES: [Theme; 15] = [
     Theme {
         name: "dark",
         base: Style::new(),
@@ -52,25 +162,7 @@ pub static THEMES: [Theme; 9] = [
             rgb(0x6fc9c0),
             rgb(0xb4c472),
         ],
-    },
-    // <https://github.com/morhetz/gruvbox>.
-    Theme {
-        name: "gruvbox",
-        base: on(0x282828, 0xebdbb2),
-        dim: rgb(0xa89984),
-        frame: rgb(0x665c54),
-        message: rgb(0xfabd2f),
-        statuses: [rgb(0xfabd2f), rgb(0x9fd04a), rgb(0x7fb2d9), rgb(0x7c6f64)],
-        selected: on(0x504945, 0xfbf1c7),
-        found: on(0xd79921, 0x282828),
-        agents: [
-            rgb(0xfe8019),
-            rgb(0x83a598),
-            rgb(0xd3869b),
-            rgb(0xff7b6b),
-            rgb(0x8ec07c),
-            rgb(0xb8bb26),
-        ],
+        art: None,
     },
     // <https://www.nordtheme.com>, the statuses are shades of blue.
     Theme {
@@ -90,6 +182,7 @@ pub static THEMES: [Theme; 9] = [
             rgb(0x8fbcbb),
             rgb(0xa3be8c),
         ],
+        art: None,
     },
     // <https://github.com/folke/tokyonight.nvim>.
     Theme {
@@ -109,25 +202,7 @@ pub static THEMES: [Theme; 9] = [
             rgb(0x73daca),
             rgb(0x9ece6a),
         ],
-    },
-    // <https://draculatheme.com>.
-    Theme {
-        name: "dracula",
-        base: on(0x282a36, 0xf8f8f2),
-        dim: rgb(0x949dc0),
-        frame: rgb(0x565a73),
-        message: rgb(0xf1fa8c),
-        statuses: [rgb(0xf1fa8c), rgb(0x50fa7b), rgb(0x8be9fd), rgb(0x6d78a5)],
-        selected: on(0x44475a, 0xffffff),
-        found: on(0xffb86c, 0x282a36),
-        agents: [
-            rgb(0xffb86c),
-            rgb(0x8be9fd),
-            rgb(0xbd93f9),
-            rgb(0xff79c6),
-            rgb(0x7fe0c8),
-            rgb(0xa5f075),
-        ],
+        art: None,
     },
     // <https://rosepinetheme.com>, the statuses are shades of rose.
     Theme {
@@ -147,44 +222,7 @@ pub static THEMES: [Theme; 9] = [
             rgb(0x9ccfd8),
             rgb(0xb5c99a),
         ],
-    },
-    // <https://github.com/sainnhe/everforest>.
-    Theme {
-        name: "everforest",
-        base: on(0x2d353b, 0xd3c6aa),
-        dim: rgb(0x9da9a0),
-        frame: rgb(0x56635f),
-        message: rgb(0xdbbc7f),
-        statuses: [rgb(0xe8c477), rgb(0xa7c080), rgb(0x7fbbb3), rgb(0x74807a)],
-        selected: on(0x424e55, 0xf7efd9),
-        found: on(0xdbbc7f, 0x2d353b),
-        agents: [
-            rgb(0xe69875),
-            rgb(0x7fbbb3),
-            rgb(0xd699b6),
-            rgb(0xf0908f),
-            rgb(0x83c092),
-            rgb(0xa7c080),
-        ],
-    },
-    // Everything is green.
-    Theme {
-        name: "matrix",
-        base: on(0x07100a, 0xa5e8b5),
-        dim: rgb(0x5c9a6c),
-        frame: rgb(0x28532f),
-        message: rgb(0xd9ff66),
-        statuses: [rgb(0xe2ffe8), rgb(0x3fdc68), rgb(0x24b84c), rgb(0x1f6b35)],
-        selected: on(0x143d20, 0xe2ffe8),
-        found: on(0x5dff83, 0x07100a),
-        agents: [
-            rgb(0xc6f27a),
-            rgb(0x62d9b0),
-            rgb(0x9fd6a0),
-            rgb(0xe0e68a),
-            rgb(0x4fd6d0),
-            rgb(0x86e34f),
-        ],
+        art: None,
     },
     // An old monitor.
     Theme {
@@ -204,6 +242,37 @@ pub static THEMES: [Theme; 9] = [
             rgb(0xd6c25a),
             rgb(0xc9b06e),
         ],
+        art: None,
+    },
+    BORDEAUX,
+    Theme {
+        name: "bordeaux eclipse",
+        art: Some(Art::Eclipse),
+        ..BORDEAUX
+    },
+    LIME,
+    Theme {
+        name: "lime panda",
+        art: Some(Art::Panda),
+        ..LIME
+    },
+    CLOUD,
+    Theme {
+        name: "cloud meadow",
+        art: Some(Art::Meadow),
+        ..CLOUD
+    },
+    FOREST,
+    Theme {
+        name: "forest mountains",
+        art: Some(Art::Forest),
+        ..FOREST
+    },
+    SPACE,
+    Theme {
+        name: "space planet",
+        art: Some(Art::Space),
+        ..SPACE
     },
 ];
 
@@ -224,11 +293,7 @@ impl Theme {
 
 /// Where the name of the theme is kept.
 pub fn file() -> Option<PathBuf> {
-    let settings = match env::var_os("APPDATA") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => env::home_dir()?.join("AppData").join("Roaming"),
-    };
-    Some(settings.join("simplePicker").join("theme"))
+    Some(system::settings()?.join("theme"))
 }
 
 /// The theme you have chosen, or the first one if there is none with such a name.
@@ -274,31 +339,36 @@ mod tests {
         for theme in &THEMES {
             // The usual colors of Windows Terminal.
             let back = theme.base.bg.unwrap_or(rgb(0x0c0c0c));
+            let mut backs = vec![back];
+            // The text is over the picture.
+            backs.extend(theme.art.iter().flat_map(|art| art.colors(back)));
             let text = theme.base.fg.unwrap_or(rgb(0xcccccc));
             let row = theme.selected.bg.unwrap();
-            let check = |what: &str, a, b, least| {
-                let contrast = contrast(a, b);
+            let check_all = |what: &str, a, backs: &[Color], least| {
+                let all = backs.iter().map(|&back| contrast(a, back));
+                let contrast = all.fold(f64::MAX, f64::min);
                 let name = theme.name;
                 assert!(contrast >= least, "{name}, {what}: {contrast:.1} < {least}");
             };
-            check("text", text, back, 7.0);
-            check("dim", theme.dim, back, 4.0);
-            check("message", theme.message, back, 4.5);
+            let check = |what: &str, a, b, least| check_all(what, a, &[b], least);
+            check_all("text", text, &backs, 7.0);
+            check_all("dim", theme.dim, &backs, 4.0);
+            check_all("message", theme.message, &backs, 4.5);
             let [needs_you, working, ready, inactive] = theme.statuses;
-            check("needs you", needs_you, back, 6.0);
-            check("working", working, back, 4.5);
-            check("ready", ready, back, 4.0);
-            check("inactive", inactive, back, 2.4);
+            check_all("needs you", needs_you, &backs, 6.0);
+            check_all("working", working, &backs, 4.5);
+            check_all("ready", ready, &backs, 4.0);
+            check_all("inactive", inactive, &backs, 2.4);
             for color in [needs_you, working, ready] {
                 check("selected status", color, row, 2.8);
             }
-            check("frame", theme.frame, back, 1.6);
+            check_all("frame", theme.frame, &backs, 1.6);
             check("selected", theme.selected.fg.unwrap(), row, 7.0);
-            check("selection", row, back, 1.2);
+            check_all("selection", row, &backs, 1.2);
             let found = theme.found;
             check("found", found.fg.unwrap(), found.bg.unwrap(), 4.5);
             for (n, &color) in theme.agents.iter().enumerate() {
-                check(&format!("color {n}"), color, back, 4.5);
+                check_all(&format!("color {n}"), color, &backs, 4.5);
                 check(&format!("selected color {n}"), color, row, 3.0);
             }
         }
@@ -306,7 +376,7 @@ mod tests {
 
     #[test]
     fn shades_go_from_light_to_dark() {
-        for name in ["nord", "rose pine", "matrix", "amber"] {
+        for name in ["nord", "rose pine", "amber", "bordeaux", "lime"] {
             let theme = THEMES.iter().find(|theme| theme.name == name).unwrap();
             let back = theme.base.bg.unwrap();
             for pair in theme.statuses.windows(2) {

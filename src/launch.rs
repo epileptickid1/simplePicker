@@ -5,9 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::session::{Agent, Session};
-
-/// File types that can be started directly.
-const PROGRAMS: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
+use crate::system;
 
 /// How to start an agent.
 #[derive(Debug, PartialEq)]
@@ -20,8 +18,7 @@ pub struct Command {
 /// The command that resumes the session in its folder.
 /// Nothing runs yet, so the picker can still show an error.
 pub fn command(session: &Session) -> Result<Command, String> {
-    let (path, pathext) = search_path();
-    command_in(session, &path, &pathext)
+    command_in(session, &search_path())
 }
 
 /// The command that starts a new chat in a folder.
@@ -35,18 +32,14 @@ pub fn new_chat(program: &Path, folder: &Path) -> Command {
 
 /// The file of an agent, if it is installed.
 pub fn program(agent: Agent) -> Option<PathBuf> {
-    let (path, pathext) = search_path();
-    find(agent.name(), &path, &pathext)
+    system::find(agent.name(), &search_path())
 }
 
-/// `PATH` and `PATHEXT`.
-fn search_path() -> (OsString, String) {
-    let path = env::var_os("PATH").unwrap_or_default();
-    let pathext = env::var("PATHEXT").unwrap_or_else(|_| PROGRAMS.join(";"));
-    (path, pathext)
+fn search_path() -> OsString {
+    env::var_os("PATH").unwrap_or_default()
 }
 
-fn command_in(session: &Session, path: &OsStr, pathext: &str) -> Result<Command, String> {
+fn command_in(session: &Session, path: &OsStr) -> Result<Command, String> {
     let (agent, id) = (session.agent.name(), session.id.as_str());
     // A leading hyphen would turn the ID into an option.
     let safe = id
@@ -61,7 +54,7 @@ fn command_in(session: &Session, path: &OsStr, pathext: &str) -> Result<Command,
     if !session.cwd.is_dir() {
         return Err(format!("folder not found: {}", session.cwd.display()));
     }
-    let program = find(agent, path, pathext).ok_or_else(|| format!("{agent} not found in PATH"))?;
+    let program = system::find(agent, path).ok_or_else(|| format!("{agent} not found in PATH"))?;
 
     let args = match session.agent {
         Agent::Claude => vec!["--resume".into(), id.into()],
@@ -77,54 +70,14 @@ fn command_in(session: &Session, path: &OsStr, pathext: &str) -> Result<Command,
     })
 }
 
-/// Looks for a program like a terminal does, but never in the current folder.
-/// A file without an extension is skipped: npm puts a Unix script next to `codex.cmd`.
-fn find(name: &str, path: &OsStr, pathext: &str) -> Option<PathBuf> {
-    let extensions: Vec<_> = pathext
-        .split(';')
-        .map(str::to_ascii_lowercase)
-        .filter(|ext| PROGRAMS.contains(&ext.as_str()))
-        .collect();
-    env::split_paths(path)
-        .filter(|dir| dir.is_absolute())
-        .flat_map(|dir| {
-            extensions
-                .iter()
-                .map(move |ext| dir.join(format!("{name}{ext}")))
-        })
-        .find(|file| file.is_file())
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn SetConsoleCtrlHandler(
-        handler: Option<unsafe extern "system" fn(u32) -> i32>,
-        add: i32,
-    ) -> i32;
-}
-
-/// Neither Ctrl+C nor Ctrl+Break ends this program: in the picker the first is a key, and in
-/// a chat it belongs to the agent. A handler is used and not the "ignore Ctrl+C" flag of the
-/// process, because the agent would inherit the flag.
-pub fn ignore_ctrl_c() {
-    unsafe extern "system" fn handler(event: u32) -> i32 {
-        // Ctrl+C is 0, Ctrl+Break is 1. Closing the window still ends the picker.
-        i32::from(event <= 1)
-    }
-    // SAFETY: the handler only reads its argument and exists as long as the program does.
-    unsafe { SetConsoleCtrlHandler(Some(handler), 1) };
-}
-
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::time::SystemTime;
 
     use super::*;
-    use crate::sources::TempDir;
+    use crate::sources::{TempDir, script};
 
     const ID: &str = "c1a0de00-0000-4000-8000-000000000001";
-    const PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.JS";
 
     fn session(agent: Agent, id: &str, cwd: PathBuf) -> Session {
         Session {
@@ -150,15 +103,14 @@ mod tests {
             (Agent::Copilot, ID, format!("--resume={ID}")),
             (Agent::OpenCode, "ses_1aB", "--session ses_1aB".to_owned()),
         ] {
-            let program = dir.0.join(format!("{}.cmd", agent.name()));
-            fs::write(&program, "").unwrap();
+            let program = script(&dir, agent.name(), "");
             let session = session(agent, id, dir.0.clone());
             let expected = Command {
                 program: program.clone(),
                 args: args.split(' ').map(OsString::from).collect(),
                 folder: dir.0.clone(),
             };
-            let command = command_in(&session, dir.0.as_os_str(), PATHEXT);
+            let command = command_in(&session, dir.0.as_os_str());
             assert_eq!(command, Ok(expected));
             assert!(new_chat(&program, &dir.0).args.is_empty());
         }
@@ -167,9 +119,9 @@ mod tests {
     #[test]
     fn refuses_what_cannot_be_resumed() {
         let dir = TempDir::new("launch-refuse");
-        fs::write(dir.0.join("claude.exe"), "").unwrap();
+        script(&dir, "claude", "");
         let error = |session: &Session| {
-            command_in(session, dir.0.as_os_str(), PATHEXT)
+            command_in(session, dir.0.as_os_str())
                 .unwrap_err()
                 .split(':')
                 .next()
@@ -189,27 +141,5 @@ mod tests {
         );
         let missing = session(Agent::Codex, ID, dir.0.clone());
         assert_eq!(error(&missing), "codex not found in PATH");
-    }
-
-    #[test]
-    fn finds_programs_like_a_terminal() {
-        let dir = TempDir::new("launch-find");
-        let (first, second) = (dir.0.join("first"), dir.0.join("second"));
-        for (folder, files) in [
-            (&first, &["codex", "codex.ps1", "agy.js"][..]),
-            (&second, &["codex.cmd", "codex", "agy.exe", "agy.cmd"][..]),
-        ] {
-            fs::create_dir(folder).unwrap();
-            for file in files {
-                fs::write(folder.join(file), "").unwrap();
-            }
-        }
-        let path =
-            env::join_paths([PathBuf::from("tests/fixtures/bin"), first, second.clone()]).unwrap();
-        let found = |name| find(name, &path, PATHEXT);
-        assert_eq!(found("codex"), Some(second.join("codex.cmd")));
-        assert_eq!(found("agy"), Some(second.join("agy.exe")));
-        // Only in a folder with a relative path.
-        assert_eq!(found("claude"), None);
     }
 }

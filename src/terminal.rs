@@ -1,24 +1,56 @@
 //! What agents and the terminal say to each other between the text and the keys.
 
 use std::collections::BTreeMap;
-use std::str;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
+use std::{env, str};
+
+use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
 
 use crate::{kernels, search};
+
+/// Columns and rows.
+pub type Size = (u16, u16);
 
 const ESC: u8 = 0x1b;
 /// A sequence longer than this is not waited for: it is a picture or something else that is of no
 /// interest here.
 const LONGEST: usize = 64 * 1024;
 
+/// The parts of `RESET` that are not the same everywhere: what ends a sequence that was cut, and
+/// the way to the main screen. It moves the cursor to where it was saved, even if this is the main
+/// one already.
+#[cfg(windows)]
+macro_rules! part {
+    (end) => {
+        "\x18"
+    };
+    (leave_alternate) => {
+        "\x1b[?1049l"
+    };
+}
+/// Konsole would show a sign for the end above, and tmux saves the cursor only on the way to the
+/// alternate screen.
+#[cfg(not(windows))]
+macro_rules! part {
+    (end) => {
+        "\x1b\\"
+    };
+    (leave_alternate) => {
+        "\x1b[?1049h\x1b[?1049l"
+    };
+}
+
 /// Takes back whatever an agent may have asked of the terminal, also in the middle of a sequence.
 /// After it the terminal keeps the old picture for a moment, so that it does not flicker before
 /// there is a new one: `DRAWN` ends that, and agents do it too.
 pub const RESET: &str = concat!(
-    "\x18\x1b[?2026h",
-    // The keyboard protocol of kitty, separately for both screens. Leaving the alternate one
-    // moves the cursor to where it was saved, even if this is the main one already.
-    "\x1b[<99u\x1b7\x1b[?1049l\x1b[<99u\x1b[>4m",
+    part!(end),
+    "\x1b[?2026h",
+    // The keyboard protocol of kitty, separately for both screens.
+    "\x1b[<99u\x1b7",
+    part!(leave_alternate),
+    "\x1b[<99u\x1b[>4m",
     "\x1b[?1;5;9;66;1000;1002;1003;1004;1005;1006;1015;1016;2004;2031;2048;9001l",
     "\x1b[?7;25;1007h\x1b>\x1b[4l\x1b[0 q\x1b]9;4;0;0\x07",
     // The whole screen scrolls. This moves the cursor too.
@@ -26,7 +58,7 @@ pub const RESET: &str = concat!(
 );
 pub const DRAWN: &str = "\x1b[?2026l";
 /// The part of `RESET` that brings back the main screen.
-pub const LEAVE_ALTERNATE: &str = "\x1b[?1049l";
+pub const LEAVE_ALTERNATE: &str = part!(leave_alternate);
 
 /// The length of the escape sequence these bytes start with. `None` if it goes on after them.
 fn sequence(bytes: &[u8]) -> Option<usize> {
@@ -41,7 +73,11 @@ fn sequence(bytes: &[u8]) -> Option<usize> {
                 _ => Some(end),
             }
         }
+        // Some terminals send arrows and `F1` like this.
+        b'O' => bytes.get(2).map(|_| 3),
         b' '..=b'/' => end(|b| matches!(b, 0x30..=0x7e)),
+        // The first one was only the key Esc.
+        &ESC => Some(1),
         _ => Some(2),
     }
 }
@@ -147,6 +183,11 @@ impl Asked {
         b""
     }
 
+    /// Whether the agent wants to know if its window has the focus.
+    pub fn wants_focus(&self) -> bool {
+        self.modes.get(&1004) == Some(&true)
+    }
+
     /// Tells it to the terminal, whatever is there now. After it the screen is empty, and the agent
     /// has to draw.
     pub fn again(&self) -> Vec<u8> {
@@ -170,6 +211,27 @@ impl Asked {
     }
 }
 
+/// What has come from the terminal for a chat.
+#[derive(Debug, Default)]
+pub struct Taken {
+    pub text: String,
+    /// The window has got another size.
+    pub is_size: bool,
+}
+
+/// A key as the list gets it.
+#[derive(Clone, Copy, Debug)]
+pub struct Press {
+    /// See `hot_key`.
+    pub place: u32,
+    pub modifiers: KeyModifiers,
+    pub is_down: bool,
+    /// It may be a part of an answer to an agent: the terminal has sent it without a key.
+    pub is_sent: bool,
+    /// `None` if it means nothing for the list.
+    pub key: Option<KeyEvent>,
+}
+
 /// The keys that belong to simplePicker everywhere.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotKey {
@@ -190,7 +252,7 @@ pub fn hot_key(place: u32, alt: bool, others: bool) -> Option<HotKey> {
 
 /// Tells a new press of a hot key from one that is held down: otherwise the list and the chat would
 /// take turns.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Held {
     /// The place of the key, and until when a press is only a repeated one.
     last: Option<(u32, Instant)>,
@@ -202,9 +264,9 @@ impl Held {
     /// The key on this place is down. Returns whether this is a new press.
     pub fn press(&mut self, place: u32, now: Instant) -> bool {
         // Not every terminal tells when a key is let go of. But a held one is repeated: after half
-        // a second for the first time, or after a whole one if you have set it so, and then many
-        // times in a second. The list may be moving meanwhile.
-        const FIRST: Duration = Duration::from_millis(600);
+        // a second for the first time (0.6 s in KDE, 0.66 s in X11), or after a whole one if you
+        // have set it so, and then many times in a second. The list may be moving meanwhile.
+        const FIRST: Duration = Duration::from_millis(if cfg!(windows) { 600 } else { 750 });
         const FIRST_AT_MOST: Duration = Duration::from_millis(1200);
         const NEXT: Duration = Duration::from_millis(300);
         let is_held = matches!(self.last, Some((held, until)) if held == place && now < until);
@@ -252,9 +314,10 @@ pub struct Key {
 pub fn next<'a>(input: &mut &'a str) -> Option<Input<'a>> {
     let len = match input.find('\x1b') {
         _ if input.is_empty() => return None,
-        // Alt and a letter outside of ASCII is more than two bytes.
+        // Alt and a letter. Outside of ASCII it is more than two bytes, and with some signs sequences
+        // begin that nobody types.
         Some(0) => match input.chars().nth(1) {
-            Some(c) if !c.is_ascii() => 1 + c.len_utf8(),
+            Some(c) if !c.is_ascii() || (' '..='/').contains(&c) => 1 + c.len_utf8(),
             _ => sequence(input.as_bytes())?,
         },
         Some(text) => text,
@@ -262,7 +325,7 @@ pub fn next<'a>(input: &mut &'a str) -> Option<Input<'a>> {
     };
     let (part, rest) = input.split_at(len);
     *input = rest;
-    Some(match key(part) {
+    Some(match key(part, *IS_KONSOLE) {
         Some(key) => Input::Key(key, part),
         None => Input::Other(part),
     })
@@ -277,12 +340,22 @@ fn place(letter: char) -> u32 {
     }
 }
 
+/// The same if the terminal tells only the letter. The key before `1` has an apostrophe on
+/// a Ukrainian keyboard.
+fn place_by_letter(letter: char) -> u32 {
+    place(if letter == '\'' { '`' } else { letter })
+}
+
+/// Konsole tells the place of another key, for example that of `9` for `1` and of `` ` `` for `f`.
+static IS_KONSOLE: LazyLock<bool> =
+    LazyLock::new(|| !cfg!(test) && env::var_os("KONSOLE_VERSION").is_some());
+
 /// Terminals report keys in one of two ways: as Windows does, or, if the agent has asked for it,
 /// as kitty does. Both tell the place of a key.
-fn key(sequence: &str) -> Option<Key> {
+fn key(sequence: &str, is_konsole: bool) -> Option<Key> {
     // Old terminals know neither, there only the letter is known.
     if let Some(Ok(letter)) = sequence.strip_prefix('\x1b').map(str::parse) {
-        let place = place(letter);
+        let place = place_by_letter(letter);
         let hot = hot_key(place, true, false)?;
         return Some(Key {
             hot: Some(hot),
@@ -318,18 +391,32 @@ fn key(sequence: &str) -> Option<Key> {
             letter: char::from_u32(letter).filter(|_| is_letter && letter != 0),
         });
     }
-    let codes = field()?;
+    let mut codes = field()?;
     let number = |fields: &[Option<u32>], n: usize| fields.get(n).copied().flatten();
-    let code = number(&codes, 0)?;
+    let state = field().unwrap_or_default();
+    let mut code = number(&codes, 0)?;
+    // <https://invisible-island.net/xterm/modified-keys.html>
+    let is_xterm = (end, code) == ('~', 27);
+    if is_xterm {
+        codes = field()?;
+        code = number(&codes, 0)?;
+    }
+    let end = if is_xterm { 'u' } else { end };
     let place = match end {
+        _ if is_xterm => place_by_letter(char::from_u32(code)?),
         'u' => {
+            let letter = char::from_u32(code)?;
             // The third one is the letter on the same place of an English keyboard.
-            place(char::from_u32(number(&codes, 2).unwrap_or(code))?)
+            match number(&codes, 2).filter(|_| !is_konsole) {
+                Some(english) => place(char::from_u32(english)?),
+                None if cfg!(windows) => place(letter),
+                // Not every terminal on Linux tells it.
+                None => place_by_letter(letter),
+            }
         }
         '~' if code == 24 => 88,
         _ => return None,
     };
-    let state = field().unwrap_or_default();
     // The first two bits after subtracting one are Shift and Alt, after six more there are only
     // Caps Lock and Num Lock.
     let modifiers = number(&state, 0).unwrap_or(1).saturating_sub(1) & 0x3f;
@@ -543,13 +630,38 @@ mod tests {
             ("\x1b0", Some(Chat(10))),
             ("\x1b`", Some(List)),
             ("\x1bё", Some(List)),
-            ("\x1b[39;3u", None),
+            // In a Ukrainian layout, the second one from Alacritty.
+            ("\x1b'", Some(List)),
+            ("\x1b[39;3u", (!cfg!(windows)).then_some(List)),
+            // From xterm and tmux.
+            ("\x1b[27;3;49~", Some(Chat(1))),
+            ("\x1b[27;3;39~", Some(List)),
+            ("\x1b[27;5;49~", None),
             ("\x1b[49;4u", None),
             ("\x1b[49;7u", None),
             ("\x1b[49u", None),
             ("\x1b[24;2~", None),
         ] {
             assert_eq!(hot(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn does_not_believe_konsole() {
+        use HotKey::{Chat, List};
+        // `1`, `0`, the key before `1` in three layouts, and `f` in two.
+        for (input, expected) in [
+            ("\x1b[49::57;3u", Some(Chat(1))),
+            ("\x1b[48::114;3u", Some(Chat(10))),
+            ("\x1b[96::110;3u", Some(List)),
+            ("\x1b[1105::110;3u", Some(List)),
+            ("\x1b[39::110;3u", Some(List)),
+            ("\x1b[102::96;3u", None),
+            ("\x1b[1072::96;3u", None),
+        ] {
+            let hot = key(input, true).unwrap().hot;
+            assert_eq!(hot, expected, "{input:?}");
         }
     }
 
@@ -564,7 +676,7 @@ mod tests {
         }
         assert!(held.press(2, at(1010)), "another key");
         // Nobody has told that it was let go of, but a held key would be repeated sooner.
-        assert!(held.press(2, at(1700)));
+        assert!(held.press(2, at(1770)));
         assert!(!held.press(2, at(2000)));
         assert!(held.press(2, at(2400)));
         held.release(41);

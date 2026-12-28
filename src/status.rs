@@ -4,22 +4,12 @@
 use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::ffi::c_void;
-use std::fs::{self, DirEntry};
+use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpStream;
-use std::os::windows::io::{
-    AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, OwnedHandle, OwnedSocket, RawHandle,
-    RawSocket,
-};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::ptr;
-use std::sync::Once;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::thread;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -27,7 +17,10 @@ use tungstenite::{Message, WebSocket};
 
 use crate::session::{Agent, Status};
 use crate::sources::{self, Roots, agy, copilot, kimi, opencode};
-use crate::{console, launch};
+use crate::system::process::{
+    Process, Stream, connect, is_from, locked, processes, runs_kimi, start, started,
+};
+use crate::{launch, system};
 
 pub const AGENTS: [Agent; 6] = [
     Agent::Claude,
@@ -228,7 +221,7 @@ impl Claude {
         if agent != Agent::Claude {
             return None;
         }
-        Self::new(launch::program(agent)?, console::folder()?.join("claude"))
+        Self::new(launch::program(agent)?, system::cache()?.join("claude"))
     }
 
     fn new(program: PathBuf, note: PathBuf) -> Option<Self> {
@@ -284,17 +277,16 @@ fn claude_files(root: &Path) -> Option<Vec<Value>> {
             continue;
         };
         let its_start = match started(process) {
-            Err(e) if e.raw_os_error() != Some(ERROR_ACCESS_DENIED) => continue,
+            Err(e) if e.kind() != ErrorKind::PermissionDenied => continue,
             // It is not known if it runs as an administrator.
             its_start => its_start.ok(),
         };
         let mut session = read(file.path())?;
-        let start = session["procStart"].as_str();
-        let start = start.and_then(|time| Some(time_of_windows(time.parse().ok()?)));
         // Another program has got the number of one that was killed.
+        let noted = session["procStart"].as_str();
         let is_other = its_start
-            .zip(start)
-            .is_some_and(|(its, start)| its != start);
+            .zip(noted)
+            .is_some_and(|(start, noted)| is_from(start, noted) == Some(false));
         // A process that waits for a task, and a window whose chat has become a task.
         let has_no_session = session["spare"] == true || session["parkedJobId"].is_string();
         if is_other || has_no_session {
@@ -497,7 +489,7 @@ impl<S: Read + Write> Server<S> {
 
 /// A connection that ends when the time is up, however often something comes.
 struct Impatient {
-    stream: TcpStream,
+    stream: Stream,
     until: Instant,
 }
 
@@ -528,84 +520,6 @@ impl Write for Impatient {
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
     }
-}
-
-#[link(name = "ws2_32")]
-unsafe extern "system" {
-    fn WSAStartup(version: u16, info: *mut u64) -> i32;
-    fn WSASocketW(
-        family: i32,
-        kind: i32,
-        protocol: i32,
-        info: *const c_void,
-        group: u32,
-        flags: u32,
-    ) -> RawSocket;
-    #[link_name = "connect"]
-    fn connect_socket(socket: RawSocket, address: *const c_void, len: i32) -> i32;
-}
-
-/// Connects to a socket with a path. The standard library cannot do it on Windows yet, but it can
-/// work with such a connection as with any other.
-fn connect(path: &Path) -> io::Result<TcpStream> {
-    let socket = socket()?;
-    let address = address(path)?;
-    let len = address.len() as i32;
-    // SAFETY: the socket is open, the address has this length.
-    match unsafe { connect_socket(socket.as_raw_socket(), address.as_ptr().cast(), len) } {
-        0 => Ok(socket.into()),
-        _ => Err(io::Error::last_os_error()),
-    }
-}
-
-const AF_UNIX: u8 = 1;
-
-fn socket() -> io::Result<OwnedSocket> {
-    const SOCK_STREAM: i32 = 1;
-    // If the programs started here got the connection too, it would stay open as long as they run.
-    const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
-    const WSA_FLAG_OVERLAPPED: u32 = 0x01;
-    static STARTED: Once = Once::new();
-    // SAFETY: WSADATA takes 408 bytes. If this fails, there will be no socket either.
-    STARTED.call_once(|| unsafe {
-        WSAStartup(0x0202, [0_u64; 51].as_mut_ptr());
-    });
-    let flags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT;
-    // SAFETY: the pointer may be null, the new socket belongs to nobody else.
-    unsafe {
-        let socket = WSASocketW(AF_UNIX.into(), SOCK_STREAM, 0, ptr::null(), 0, flags);
-        if socket == RawSocket::MAX {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(OwnedSocket::from_raw_socket(socket))
-    }
-}
-
-/// `sockaddr_un`: the family in two bytes, then the path with a zero at the end.
-fn address(path: &Path) -> io::Result<[u8; 110]> {
-    let mut address = [0; 110];
-    let path = path.to_str().ok_or(ErrorKind::InvalidInput)?.as_bytes();
-    if path.len() >= address.len() - 2 {
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    address[0] = AF_UNIX;
-    address[2..2 + path.len()].copy_from_slice(path);
-    Ok(address)
-}
-
-/// The sessions with a locked file in this folder. That is how any Codex marks what it has open,
-/// also Codex Desktop, which does not use the shared server, and so does agy. Reading a locked file
-/// fails, so nothing gets locked here.
-fn locked(dir: &Path) -> Vec<String> {
-    const ERROR_LOCK_VIOLATION: i32 = 33;
-    let files = fs::read_dir(dir);
-    let paths = files.into_iter().flatten().flatten().map(|f| f.path());
-    paths
-        .filter(|path| {
-            fs::read(path).is_err_and(|e| e.raw_os_error() == Some(ERROR_LOCK_VIOLATION))
-        })
-        .filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned()))
-        .collect()
 }
 
 /// The windows of agy lock their conversations, and what they are doing is in a database. After
@@ -657,16 +571,6 @@ fn opencode(file: &Path, program: &str) -> HashMap<String, Open> {
 
 /// How much of a log to look at for an open question. One question can hold a whole file.
 const LAST_TURN: u64 = 1024 * 1024;
-
-/// Whether some window of Kimi Code is open. Each of them has a pipe. To list the pipes is much
-/// quicker than to look into every session.
-fn runs_kimi() -> bool {
-    let is_kimi = |pipe: DirEntry| {
-        let name = pipe.file_name();
-        name.as_encoded_bytes().starts_with(b"kimi-code-live-")
-    };
-    fs::read_dir(r"\\.\pipe\").map_or(true, |pipes| pipes.flatten().any(is_kimi))
-}
 
 /// Kimi Code notes in each session which windows have it open. It also locks a session while it is
 /// busy with it or waits for you, and a few seconds longer.
@@ -760,78 +664,38 @@ fn number(value: &Value) -> Option<u32> {
     value.as_u64()?.try_into().ok()
 }
 
-/// The process runs, but as an administrator.
-const ERROR_ACCESS_DENIED: i32 = 5;
-
 /// Whether this process still runs. One that was started later only has got the same number.
 fn is_running(process: u32, since: SystemTime) -> bool {
     // The times of files and of processes can differ a little.
     const TOLERANCE: Duration = Duration::from_secs(2);
     match started(process) {
         Ok(started) => started <= since + TOLERANCE,
-        Err(e) => e.raw_os_error() == Some(ERROR_ACCESS_DENIED),
+        // It runs, but as an administrator.
+        Err(e) => e.kind() == ErrorKind::PermissionDenied,
     }
-}
-
-/// When a process was started. An error if it does not run.
-fn started(process: u32) -> io::Result<SystemTime> {
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const STILL_ACTIVE: u32 = 259;
-    // SAFETY: only numbers are passed, the new handle belongs to nobody else. The pointers point
-    // to values of the right size.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
-        if handle.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let handle = OwnedHandle::from_raw_handle(handle);
-        let (mut code, mut times) = (0, [0_u64; 4]);
-        let [started, ended, kernel, user] = &mut times;
-        if GetExitCodeProcess(handle.as_raw_handle(), &mut code) == 0
-            || GetProcessTimes(handle.as_raw_handle(), started, ended, kernel, user) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if code != STILL_ACTIVE {
-            return Err(ErrorKind::NotFound.into());
-        }
-        Ok(time_of_windows(times[0]))
-    }
-}
-
-/// Windows counts in units of 100 nanoseconds.
-fn time_of_windows(time: u64) -> SystemTime {
-    // From 1601 to 1970.
-    const UNIX_EPOCH_IN_WINDOWS: u64 = 116_444_736_000_000_000;
-    let time = time.saturating_sub(UNIX_EPOCH_IN_WINDOWS);
-    UNIX_EPOCH + Duration::from_micros(time / 10)
 }
 
 /// When the oldest of the running programs whose names begin like this was started.
 fn oldest(name: &str) -> Option<SystemTime> {
-    let is_wanted = |process: &Process| {
-        let mut start = process.name.iter().zip(name.bytes());
-        let is_same =
-            |(&a, b): (&u16, u8)| u8::try_from(a).is_ok_and(|a| a.eq_ignore_ascii_case(&b));
-        start.all(is_same)
-    };
-    let times = processes().into_iter().filter(is_wanted);
-    times.filter_map(|process| started(process.id).ok()).min()
+    let all = processes().into_iter();
+    let wanted = all.filter(|process| process.is_named(name));
+    wanted.filter_map(|process| process.started()).min()
 }
 
 /// Whether an agent has started a program that still runs, for example a server for you. What it
 /// has started within `its_start` does not count, those are its own helpers.
 pub fn has_commands(agent: u32, its_start: Duration) -> bool {
-    let Ok(start) = started(agent) else {
+    let all = processes();
+    let its_own = all.iter().find(|process| process.id == agent);
+    let Some(start) = its_own.and_then(Process::started) else {
         return false;
     };
-    let all = processes();
     let mut family = vec![(agent, start)];
     let mut n = 0;
     while let Some(&(parent, since)) = family.get(n) {
         for process in all.iter().filter(|process| process.parent == parent) {
             // An older one had another parent with the same number.
-            if let Ok(time) = started(process.id)
+            if let Some(time) = process.started()
                 && time >= since
                 && process.id != parent
             {
@@ -846,121 +710,17 @@ pub fn has_commands(agent: u32, its_start: Duration) -> bool {
     false
 }
 
-/// All programs that are running.
-fn processes() -> Vec<Process> {
-    const TH32CS_SNAPPROCESS: u32 = 2;
-    let mut process = Process {
-        size: size_of::<Process>() as u32,
-        _uses: 0,
-        id: 0,
-        _heap: 0,
-        _module: 0,
-        _threads: 0,
-        parent: 0,
-        _others: [0; 2],
-        name: [0; 260],
-    };
-    let mut found = Vec::new();
-    // SAFETY: the new handle belongs to nobody else. `process` has the layout of PROCESSENTRY32W
-    // and tells its size.
-    unsafe {
-        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if all as isize == -1 {
-            return found;
-        }
-        let all = OwnedHandle::from_raw_handle(all);
-        let mut is_there = Process32FirstW(all.as_raw_handle(), &mut process) != 0;
-        while is_there {
-            found.push(process);
-            is_there = Process32NextW(all.as_raw_handle(), &mut process) != 0;
-        }
-    }
-    found
-}
-
-/// `PROCESSENTRY32W`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Process {
-    size: u32,
-    _uses: u32,
-    id: u32,
-    _heap: usize,
-    _module: u32,
-    _threads: u32,
-    parent: u32,
-    _others: [u32; 2],
-    name: [u16; 260],
-}
-
-/// Starts a program that is not seen and cannot touch this console: it gets one of its own.
-/// It ends together with everything it has started when the time is up or the second value dropped.
-fn start(command: &mut Command, patience: Duration) -> io::Result<(Child, Sender<()>)> {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let child = command.creation_flags(CREATE_NO_WINDOW).spawn()?;
-    let group = group(&child)?;
-    let (limit, dropped) = mpsc::channel();
-    thread::spawn(move || {
-        let _: Result<(), _> = dropped.recv_timeout(patience);
-        drop(group);
-    });
-    Ok((child, limit))
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn CreateJobObjectW(security: *const c_void, name: *const u16) -> RawHandle;
-    fn SetInformationJobObject(job: RawHandle, class: i32, info: *const c_void, len: u32) -> i32;
-    fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
-    fn OpenProcess(access: u32, inherit: i32, process: u32) -> RawHandle;
-    fn CreateToolhelp32Snapshot(what: u32, process: u32) -> RawHandle;
-    fn Process32FirstW(all: RawHandle, process: *mut Process) -> i32;
-    fn Process32NextW(all: RawHandle, process: *mut Process) -> i32;
-    fn GetExitCodeProcess(process: RawHandle, code: *mut u32) -> i32;
-    fn GetProcessTimes(
-        process: RawHandle,
-        started: *mut u64,
-        ended: *mut u64,
-        kernel: *mut u64,
-        user: *mut u64,
-    ) -> i32;
-}
-
-/// The program and everything it starts. All of them end when the handle is closed,
-/// even if this program has crashed.
-fn group(child: &Child) -> io::Result<OwnedHandle> {
-    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION. Only the flags are set, they are the third field.
-    const LIMITS: i32 = 9;
-    const KILL_ON_JOB_CLOSE: u64 = 0x2000;
-    let mut limits = [0_u64; 18];
-    limits[2] = KILL_ON_JOB_CLOSE;
-    let len = size_of_val(&limits) as u32;
-    // SAFETY: the pointers are null where that is allowed or point to `limits` of this length,
-    // the handles are open.
-    unsafe {
-        let job = CreateJobObjectW(ptr::null(), ptr::null());
-        if job.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let job = OwnedHandle::from_raw_handle(job);
-        let limits = limits.as_ptr().cast();
-        if SetInformationJobObject(job.as_raw_handle(), LIMITS, limits, len) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // This fails only if the program has already ended.
-        AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle());
-        Ok(job)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::sync::mpsc;
+    use std::thread;
 
     use rusqlite::Connection;
 
     use super::*;
-    use crate::sources::TempDir;
+    use crate::sources::{TempDir, script};
+    use crate::system::process::tests::{Listener, noted};
 
     fn open(status: Status, reason: Option<&str>) -> Open {
         Open {
@@ -1057,26 +817,22 @@ mod tests {
         }
     }
 
-    /// A program for a test: a batch file.
-    fn program(dir: &TempDir, name: &str, script: &str) -> std::path::PathBuf {
-        let path = dir.0.join(name);
-        fs::write(&path, format!("@echo off\r\n{script}\r\n")).unwrap();
-        path
-    }
-
     #[test]
     fn asks_claude() {
         let dir = TempDir::new("status-claude");
         let report = r#"[{"sessionId":"one","status":"busy"}]"#;
         fs::write(dir.0.join("report.json"), report).unwrap();
-        let ask = |script| claude(&program(&dir, "claude.cmd", script), PATIENCE);
+        let ask = |text| claude(&script(&dir, "claude", text), PATIENCE);
 
-        let script = r#"if "%*"=="agents --json" type "%~dp0report.json""#;
+        let report = match cfg!(windows) {
+            true => r#"if "%*"=="agents --json" type "%~dp0report.json""#,
+            false => r#"[ "$*" = "agents --json" ] && cat "$(dirname "$0")/report.json""#,
+        };
         let expected = HashMap::from([("one".to_owned(), open(Status::Working, None))]);
-        assert_eq!(ask(script), Some(expected));
+        assert_eq!(ask(report), Some(expected));
         // An older version, a warning before the report, a program that cannot start.
-        assert_eq!(ask("echo unknown command>&2& exit /b 1"), None);
-        assert_eq!(ask("echo Warning& echo []"), None);
+        assert_eq!(ask("echo unknown command>&2\nexit 1"), None);
+        assert_eq!(ask("echo Warning\necho []"), None);
         assert_eq!(ask("echo {}"), None);
         assert_eq!(ask("echo []"), Some(HashMap::new()));
         assert_eq!(claude(&dir.0.join("gone.cmd"), PATIENCE), None);
@@ -1085,11 +841,8 @@ mod tests {
     /// What Claude Code writes about a window. The program that runs in it is this one.
     fn window(changes: Value) -> Value {
         let me = std::process::id();
-        let start = started(me).unwrap().duration_since(UNIX_EPOCH).unwrap();
-        // From 1601, in units of 100 nanoseconds.
-        let start = (start.as_micros() + 11_644_473_600_000_000) * 10;
         let mut window = json!({
-            "pid": me, "procStart": start.to_string(), "kind": "interactive",
+            "pid": me, "procStart": noted(me), "kind": "interactive",
             "sessionId": "one", "status": "idle", "version": "2.1.358",
         });
         for (name, value) in changes.as_object().unwrap() {
@@ -1107,7 +860,9 @@ mod tests {
         assert_eq!(claude_files(&dir.0), Some(Vec::new()));
 
         // None of these say anything, and those that are broken do not matter.
-        let mut ended = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        let mut ended = Command::new(script(&dir, "ends", "exit 0"))
+            .spawn()
+            .unwrap();
         ended.wait().unwrap();
         fs::write(sessions.join(format!("{}.json", ended.id())), "\0\0").unwrap();
         fs::write(sessions.join("1.0a.key"), "secret").unwrap();
@@ -1213,8 +968,11 @@ mod tests {
         let dir = TempDir::new("status-claude-version");
         fs::create_dir(dir.0.join("sessions")).unwrap();
         let starts = dir.0.join("starts");
-        let script = r#"echo once>>"%~dp0starts"& type "%~dp0report.json""#;
-        let program = program(&dir, "claude.cmd", script);
+        let text = match cfg!(windows) {
+            true => "echo once>>\"%~dp0starts\"\ntype \"%~dp0report.json\"",
+            false => "cd \"$(dirname \"$0\")\"\necho once >> starts\ncat report.json",
+        };
+        let program = script(&dir, "claude", text);
         let note = dir.0.join("new folder").join("claude");
         let claude = || Claude::new(program.clone(), note.clone()).unwrap();
         // The status in the files and in the answer of the program, then what is expected:
@@ -1250,7 +1008,7 @@ mod tests {
             assert!(!claude.is_costly.get());
         }
         // An update.
-        fs::write(&program, format!("@echo off\r\n{script}\r\nrem 2\r\n")).unwrap();
+        assert_eq!(script(&dir, "claude", &format!("{text}\nexit 0")), program);
         assert!(claude().is_costly.get());
         assert_eq!(ask(&claude(), "idle", "busy"), (Working, 1));
     }
@@ -1269,7 +1027,8 @@ mod tests {
     fn does_not_wait_for_a_program_that_hangs() {
         let dir = TempDir::new("status-hangs");
         // The output stays open until the program started from the script has ended too.
-        let program = program(&dir, "hangs.cmd", "ping -n 60 127.0.0.1");
+        let text = ["sleep 60\nexit", "ping -n 60 127.0.0.1"][usize::from(cfg!(windows))];
+        let program = script(&dir, "hangs", text);
         assert_eq!(hangs(|patience| claude(&program, patience)), None);
     }
 
@@ -1349,7 +1108,10 @@ mod tests {
             std::process::id(),
             now - Duration::from_secs(3600)
         ));
-        let mut child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        let dir = TempDir::new("status-ends");
+        let mut child = Command::new(script(&dir, "ends", "exit 0"))
+            .spawn()
+            .unwrap();
         child.wait().unwrap();
         assert!(!is_running(child.id(), SystemTime::now()));
 
@@ -1357,19 +1119,22 @@ mod tests {
         let me = me.file_name().unwrap().to_str().unwrap();
         let time = started(std::process::id()).unwrap();
         assert!(time <= now && now.duration_since(time).unwrap() < Duration::from_secs(3600));
-        // The same tests may run twice at the same time.
-        assert!(oldest(&me.to_uppercase()).unwrap() <= time);
+        // The same tests may run twice at the same time. And on Linux the time is reckoned with two
+        // clocks that are not read at the same moment.
+        assert!(oldest(&me.to_uppercase()).unwrap() <= time + Duration::from_millis(1));
         assert_eq!(oldest("no such program"), None);
     }
 
     #[test]
     fn finds_what_an_agent_has_started() {
         let me = std::process::id();
-        let mut shell = Command::new("cmd")
-            .args(["/c", "ping -n 60 127.0.0.1 & rem"])
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
+        let dir = TempDir::new("status-family");
+        let text = match cfg!(windows) {
+            true => "ping -n 60 127.0.0.1 >nul\nrem",
+            // The time of a process is known to a hundredth of a second.
+            false => "sleep 0.1\nsleep 60\nexit",
+        };
+        let mut shell = Command::new(script(&dir, "agent", text)).spawn().unwrap();
         let start = Instant::now();
         // The program of the shell belongs to the agent too.
         while !has_commands(shell.id(), Duration::ZERO) {
@@ -1378,11 +1143,18 @@ mod tests {
         assert!(has_commands(me, Duration::ZERO));
         let hour = Duration::from_secs(3600);
         assert!(!has_commands(shell.id(), hour) && !has_commands(me, hour));
-        let ping = processes().into_iter().find(|p| p.parent == shell.id());
-        let ping = ping.unwrap().id;
-        for id in [ping, shell.id()] {
-            let mut kill = Command::new("taskkill");
-            kill.args(["/f", "/pid", &id.to_string()]).output().unwrap();
+        let child = processes().into_iter().find(|p| p.parent == shell.id());
+        for id in [child.unwrap().id, shell.id()] {
+            let mut kill = match cfg!(windows) {
+                true => Command::new("taskkill"),
+                // Not every system has a program for this.
+                false => Command::new("sh"),
+            };
+            kill.args(match cfg!(windows) {
+                true => ["/f", "/pid"],
+                false => ["-c", "kill -9 $0"],
+            });
+            kill.arg(id.to_string()).output().unwrap();
         }
         shell.wait().unwrap();
         assert!(!has_commands(shell.id(), Duration::ZERO));
@@ -1527,7 +1299,11 @@ mod tests {
         ];
         let expected = expected.map(|(id, open)| (id.to_owned(), open));
         assert_eq!(agy(&dir.0), Some(HashMap::from(expected)));
-        drop(windows);
+        // To close them would not be enough on Linux: a program that another test starts has them for
+        // a moment too.
+        for window in windows {
+            window.unlock().unwrap();
+        }
         assert_eq!(agy(&dir.0), Some(HashMap::new()));
     }
 
@@ -1847,28 +1623,9 @@ mod tests {
         assert!(started.elapsed() < PATIENCE);
     }
 
-    #[link(name = "ws2_32")]
-    unsafe extern "system" {
-        fn bind(socket: RawSocket, address: *const c_void, len: i32) -> i32;
-        fn listen(socket: RawSocket, waiting: i32) -> i32;
-        fn accept(socket: RawSocket, address: *mut c_void, len: *mut i32) -> RawSocket;
-    }
-
     /// Listens where Codex does. The folder must exist.
-    fn listener(home: &TempDir) -> OwnedSocket {
-        let path = home.0.join("app-server-control/app-server-control.sock");
-        let socket = socket().unwrap();
-        let address = address(&path).unwrap();
-        let len = address.len() as i32;
-        // SAFETY: the socket is open, the address has this length.
-        unsafe {
-            assert_eq!(
-                bind(socket.as_raw_socket(), address.as_ptr().cast(), len),
-                0
-            );
-            assert_eq!(listen(socket.as_raw_socket(), 5), 0);
-        }
-        socket
+    fn listener(home: &TempDir) -> Listener {
+        Listener::new(&home.0.join("app-server-control/app-server-control.sock"))
     }
 
     #[test]
@@ -1885,11 +1642,7 @@ mod tests {
         let listener = listener(&dir);
         let home = dir.0.clone();
         let client = thread::spawn(move || codex(&home, PATIENCE, &AtomicBool::new(false)));
-        // SAFETY: the pointers may be null, the new socket belongs to nobody else.
-        let stream = unsafe {
-            let stream = accept(listener.as_raw_socket(), ptr::null_mut(), ptr::null_mut());
-            TcpStream::from_raw_socket(stream)
-        };
+        let stream = listener.accept();
         // Windows does not always tell the server that the client has left.
         stream.set_read_timeout(Some(PATIENCE)).unwrap();
         serve(stream, like_codex);
@@ -1928,7 +1681,7 @@ mod tests {
         // Nothing has got in the way of Codex.
         let free = fs::File::open(locks.join("free.lock")).unwrap();
         free.try_lock().unwrap();
-        drop(held);
+        held.unlock().unwrap();
         assert_eq!(locked(&locks), ["free"]);
     }
 }

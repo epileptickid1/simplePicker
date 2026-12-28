@@ -5,13 +5,20 @@ use std::fs::File;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::ptr;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
+
+use ratatui::crossterm::event::{self, Event, KeyModifiers};
+
+use crate::terminal::{Press, Taken};
 
 /// The background threads ring it when they have news.
 pub struct Bell {
     event: OwnedHandle,
     /// The input of this console, whatever the standard input is.
     keys: File,
+    /// The first half of a letter that takes two places in UTF-16.
+    half: Mutex<Option<u16>>,
 }
 
 impl Bell {
@@ -25,7 +32,8 @@ impl Bell {
             }
             OwnedHandle::from_raw_handle(event)
         };
-        Ok(Self { event, keys })
+        let half = Mutex::default();
+        Ok(Self { event, keys, half })
     }
 
     /// If nobody waits now, the next wait ends at once.
@@ -52,8 +60,47 @@ impl Bell {
         self.keys.as_raw_handle()
     }
 
-    /// Takes what has happened in the console. Empty if nothing has.
-    pub fn take(&self) -> io::Result<Vec<Record>> {
+    /// Takes what has come for a chat.
+    pub fn take(&self) -> io::Result<Taken> {
+        let records = self.records()?;
+        let mut half = self.half.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(Taken {
+            text: text(&records, &mut half),
+            is_size: records.iter().any(Record::is_size),
+        })
+    }
+
+    /// The next key for the list. Whatever else has happened before it is left out.
+    pub fn next(&self) -> io::Result<Option<Press>> {
+        while let Some(record) = self.peek()? {
+            // This takes one record. It does not tell the place of the key.
+            let event = match event::poll(Duration::ZERO)? {
+                true => Some(event::read()?),
+                false => None,
+            };
+            let Some(is_down) = record.key() else {
+                continue;
+            };
+            return Ok(Some(Press {
+                place: record.place.into(),
+                modifiers: record.modifiers(),
+                is_down,
+                is_sent: record.is_sent(),
+                key: match event {
+                    Some(Event::Key(key)) => Some(key),
+                    _ => None,
+                },
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Whether nothing waits to be taken.
+    pub fn is_empty(&self) -> io::Result<bool> {
+        Ok(self.peek()?.is_none())
+    }
+
+    fn records(&self) -> io::Result<Vec<Record>> {
         let mut count = 0;
         // SAFETY: the handle is open and `count` is valid for writing.
         if unsafe { GetNumberOfConsoleInputEvents(self.keys(), &mut count) } == 0 {
@@ -68,7 +115,7 @@ impl Bell {
     }
 
     /// The next thing that has happened. It stays there.
-    pub fn peek(&self) -> io::Result<Option<Record>> {
+    fn peek(&self) -> io::Result<Option<Record>> {
         let mut record = [Record::default()];
         let count = self.read(PeekConsoleInputW, &mut record)?;
         Ok((count > 0).then_some(record[0]))
@@ -113,22 +160,22 @@ fn wait_for(handles: &[RawHandle], limit: Duration) -> io::Result<()> {
 /// `INPUT_RECORD`. The rest is about a key and has a meaning only if `kind` says so.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Record {
+struct Record {
     kind: u16,
     _gap: u16,
     is_down: i32,
     repeated: u16,
-    pub code: u16,
+    code: u16,
     /// The number of the key on the keyboard.
-    pub place: u16,
+    place: u16,
     /// A part of UTF-16.
-    pub letter: u16,
-    pub state: u32,
+    letter: u16,
+    state: u32,
 }
 
 impl Record {
     #[cfg(test)]
-    pub fn of_key(code: u16, place: u16, letter: u16, state: u32, is_down: bool) -> Self {
+    fn of_key(code: u16, place: u16, letter: u16, state: u32, is_down: bool) -> Self {
         Self {
             kind: 1,
             _gap: 0,
@@ -142,20 +189,55 @@ impl Record {
     }
 
     /// Whether it is about a key, and then whether that is down.
-    pub fn key(&self) -> Option<bool> {
+    fn key(&self) -> Option<bool> {
         (self.kind == 1).then_some(self.is_down != 0)
     }
 
     /// Whether it is a letter that the terminal has sent, without a key: from a text that is
     /// pasted or from an answer.
-    pub fn is_sent(&self) -> bool {
+    fn is_sent(&self) -> bool {
         self.kind == 1 && self.code == 0
     }
 
     /// Whether the window has got another size.
-    pub fn is_size(&self) -> bool {
+    fn is_size(&self) -> bool {
         self.kind == 4
     }
+
+    fn modifiers(&self) -> KeyModifiers {
+        let mut all = KeyModifiers::NONE;
+        all.set(KeyModifiers::ALT, self.state & 0x3 != 0);
+        all.set(KeyModifiers::CONTROL, self.state & 0xc != 0);
+        all.set(KeyModifiers::SHIFT, self.state & 0x10 != 0);
+        all
+    }
+}
+
+/// What the terminal has sent, as a text. A `half` of a letter waits for the other one.
+fn text(records: &[Record], half: &mut Option<u16>) -> String {
+    let mut letters: Vec<u16> = half.take().into_iter().collect();
+    for record in records {
+        let Record {
+            code,
+            place,
+            letter,
+            state,
+            ..
+        } = record;
+        match record.key() {
+            // This is a key itself and not something that the terminal has sent: it was pressed
+            // before the chat has got the console.
+            Some(is_down) if *code != 0 => {
+                let is_down = u8::from(is_down);
+                let key = format!("\x1b[{code};{place};{letter};{is_down};{state};1_");
+                letters.extend(key.encode_utf16());
+            }
+            Some(true) => letters.push(*letter),
+            _ => {}
+        }
+    }
+    *half = letters.pop_if(|last| (0xd800..0xdc00).contains(last));
+    String::from_utf16_lossy(&letters)
 }
 
 type ReadRecords = unsafe extern "system" fn(RawHandle, *mut Record, u32, *mut u32) -> i32;
@@ -188,4 +270,57 @@ unsafe extern "system" {
         wait_all: i32,
         milliseconds: u32,
     ) -> u32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the terminal sends without a key.
+    fn sent(text: &str) -> Vec<Record> {
+        let letters = text.encode_utf16();
+        letters
+            .map(|letter| Record::of_key(0, 0, letter, 0, true))
+            .collect()
+    }
+
+    #[test]
+    fn puts_together_what_the_terminal_has_sent() {
+        let mut half = None;
+        let mut text = |records: &[Record]| text(records, &mut half);
+        assert_eq!(text(&sent("привіт 🎉\x1b[1;1R")), "привіт 🎉\x1b[1;1R");
+        // An emoji can be cut.
+        let emoji = sent("🎉");
+        assert_eq!(text(&emoji[..1]), "");
+        assert_eq!(text(&emoji[1..]), "🎉");
+        // Keys that were pressed before the chat has got the console, and what is not a key.
+        let mut records = vec![
+            Record::of_key(13, 28, 13, 0, true),
+            Record::of_key(13, 28, 13, 0, false),
+            Record::default(),
+        ];
+        records.extend(sent("x"));
+        // The end of a letter that is typed as a number.
+        records.push(Record::of_key(0, 0, 0, 0, false));
+        let keys = "\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_x";
+        assert_eq!(text(&records), keys);
+    }
+
+    #[test]
+    fn tells_what_else_is_pressed() {
+        const ALT: KeyModifiers = KeyModifiers::ALT;
+        const CONTROL: KeyModifiers = KeyModifiers::CONTROL;
+        for (state, expected) in [
+            (0, KeyModifiers::NONE),
+            (1, ALT),
+            (2, ALT),
+            (4, CONTROL),
+            (8 | 0x10, CONTROL | KeyModifiers::SHIFT),
+            // AltGr. The locks do not count.
+            (1 | 8 | 0x20 | 0x80, ALT | CONTROL),
+        ] {
+            let key = Record::of_key(49, 2, 0, state, true);
+            assert_eq!(key.modifiers(), expected, "{state}");
+        }
+    }
 }

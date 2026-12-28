@@ -2,6 +2,7 @@
 //! written to another pipe is typed for it.
 
 use std::ffi::{OsString, c_void};
+use std::fs::File;
 use std::io::{self, ErrorKind, PipeReader, PipeWriter, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
@@ -11,8 +12,7 @@ use std::process::{self, Command, ExitStatus, Stdio};
 use std::time::Duration;
 use std::{env, fs, ptr};
 
-/// Columns and rows.
-pub type Size = (u16, u16);
+use crate::terminal::Size;
 
 /// When it is dropped, the programs in it are told that their window has been closed. Windows ends
 /// those that are still there after five seconds.
@@ -36,8 +36,17 @@ pub struct Parts {
 }
 
 impl Console {
-    /// `host` is what `host_program` has found, and `copies` is a folder for copies of it.
-    pub fn new(
+    /// A console, the way to type in it and what is drawn there. `host` is what `host_program` has
+    /// found.
+    pub fn open(size: Size, host: Option<&Path>) -> io::Result<(Self, File, PipeReader)> {
+        let (keys, input) = io::pipe()?;
+        let (picture, output) = io::pipe()?;
+        let console = Self::new(size, host, copies().as_deref(), &keys, &output)?;
+        Ok((console, OwnedHandle::from(input).into(), picture))
+    }
+
+    /// `copies` is a folder for copies of the host.
+    fn new(
         size: Size,
         host: Option<&Path>,
         copies: Option<&Path>,
@@ -203,6 +212,13 @@ impl Drop for Console {
     }
 }
 
+/// Types something. The console reads 4 KB at once. So that it does not get only a part of
+/// a sequence, it has to have read everything before there is more.
+pub fn type_in(mut input: &File, piece: &[u8]) -> io::Result<()> {
+    input.write_all(piece)?;
+    input.sync_all()
+}
+
 /// A program in a console of its own.
 pub struct Program {
     process: OwnedHandle,
@@ -254,26 +270,57 @@ fn host_of(process: RawHandle) -> Option<u32> {
 /// The program that runs the console of this process, if it is not the one of Windows. Agents
 /// look the same in a console of the same kind.
 pub fn host_program() -> Option<PathBuf> {
+    const NAME: &str = "OpenConsole.exe";
     // SAFETY: it only gives a number that means this process.
     let host = host_of(unsafe { GetCurrentProcess() })?;
     let program = program_of(open_process(host)?.as_raw_handle())?;
-    let name = program.file_name()?;
-    name.eq_ignore_ascii_case("OpenConsole.exe")
-        .then_some(program)
+    if program.file_name()?.eq_ignore_ascii_case(NAME) {
+        return Some(program);
+    }
+    // A program that is started from the Explorer gets the console of Windows, and that one hands
+    // the window over to the terminal.
+    let terminal = program_of(open_process(terminal()?)?.as_raw_handle())?;
+    Some(terminal.with_file_name(NAME)).filter(|host| host.is_file())
 }
 
-/// Where simplePicker keeps what it can make again.
-pub fn folder() -> Option<PathBuf> {
-    let folder = match env::var_os("LOCALAPPDATA") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => env::home_dir()?.join("AppData").join("Local"),
+/// Agents look at it to know that they are in Windows Terminal. Without it Claude Code does not
+/// tell apart Shift+Enter and Enter.
+pub const SESSION: &str = "WT_SESSION";
+
+/// What `SESSION` should be, if the terminal has not told it: it does so only for programs that it
+/// has started itself.
+pub fn session() -> Option<String> {
+    if env::var_os(SESSION).is_some() {
+        return None;
+    }
+    let terminal = terminal()?;
+    let this = process::id();
+    Some(format!("{terminal:08x}-0000-4000-8000-0000{this:08x}"))
+}
+
+/// The process of Windows Terminal, if the window of this console belongs to it.
+fn terminal() -> Option<u32> {
+    const ROOT_OWNER: u32 = 3;
+    let mut class = [0; 64];
+    let mut process = 0;
+    // SAFETY: the pointers are valid for writing, and `class` is as long as it is told. A window
+    // that is not there only gives zeros.
+    let len = unsafe {
+        let window = GetAncestor(GetConsoleWindow(), ROOT_OWNER);
+        GetWindowThreadProcessId(window, &mut process);
+        GetClassNameW(window, class.as_mut_ptr(), class.len() as i32)
     };
-    Some(folder.join("simplePicker"))
+    // <https://github.com/microsoft/terminal/blob/main/src/cascadia/WindowsTerminal/IslandWindow.h>
+    let is_terminal = class[..len as usize]
+        == "CASCADIA_HOSTING_WINDOW_CLASS"
+            .encode_utf16()
+            .collect::<Vec<_>>();
+    (is_terminal && process != 0).then_some(process)
 }
 
 /// Where the copies of host programs are.
-pub fn copies() -> Option<PathBuf> {
-    Some(folder()?.join("consoles"))
+fn copies() -> Option<PathBuf> {
+    Some(super::cache()?.join("consoles"))
 }
 
 /// Nobody but Windows Terminal itself may start the host that is installed with it. But everybody
@@ -306,8 +353,7 @@ fn copy(host: &Path, copies: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// The file of this program. If it has been renamed to make room for a new version, this is still
-/// the old one.
+/// The file of this program, also after it has got another name.
 pub fn this_program() -> Option<PathBuf> {
     // SAFETY: it only gives a number that means this process.
     program_of(unsafe { GetCurrentProcess() })
@@ -442,6 +488,13 @@ struct ObjectAttributes {
     _security: [usize; 2],
 }
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetAncestor(window: RawHandle, which: u32) -> RawHandle;
+    fn GetWindowThreadProcessId(window: RawHandle, process: *mut u32) -> u32;
+    fn GetClassNameW(window: RawHandle, name: *mut u16, len: i32) -> i32;
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreatePseudoConsole(
@@ -482,6 +535,7 @@ unsafe extern "system" {
         started: *mut c_void,
     ) -> i32;
     fn GetCurrentProcess() -> RawHandle;
+    fn GetConsoleWindow() -> RawHandle;
     fn GetExitCodeProcess(process: RawHandle, code: *mut u32) -> i32;
     fn OpenProcess(access: u32, inherit: i32, process: u32) -> RawHandle;
     fn QueryFullProcessImageNameW(

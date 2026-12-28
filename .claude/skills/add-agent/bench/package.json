@@ -1,0 +1,9 @@
+{
+  "name": "bench",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@xterm/headless": "5.5.0",
+    "node-pty": "1.1.0"
+  }
+}

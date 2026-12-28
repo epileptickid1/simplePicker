@@ -4,9 +4,7 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, ErrorKind, PipeReader, Read, Write};
-use std::os::windows::io::{AsHandle, OwnedHandle};
-use std::os::windows::process::CommandExt;
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::process::{self, Child, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -14,12 +12,12 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 
-use crate::console::{self, Console, Size};
 use crate::session::{self, Agent, Status};
 use crate::sources::memory::Memory;
 use crate::sources::{self, Roots};
-use crate::terminal::{Asked, Said};
-use crate::{launch, status};
+use crate::system::console::{self, Console};
+use crate::terminal::{Asked, Said, Size};
+use crate::{launch, status, system};
 
 /// The first argument of a holder.
 pub const ARGUMENT: &str = "--hold";
@@ -62,7 +60,7 @@ pub enum Message {
     /// The chat has this session now. It is told only about agents that do not tell it themselves.
     Session(String),
     // From the holder.
-    /// The agent has started. This is the process of its console, see `console::host`.
+    /// The agent has started. This is its console, see `console::host`.
     Started(u32),
     /// What the terminal is to show.
     Picture(Vec<u8>),
@@ -135,21 +133,19 @@ pub fn start(
     command: &launch::Command,
     (width, height): Size,
 ) -> io::Result<Child> {
-    const DETACHED_PROCESS: u32 = 8;
-    let program = console::this_program().ok_or(ErrorKind::NotFound)?;
-    process::Command::new(program)
+    let program = system::this_program().ok_or(ErrorKind::NotFound)?;
+    let mut holder = process::Command::new(program);
+    system::detach(&mut holder, &command.folder);
+    holder
         .args([ARGUMENT, agent.name(), id.unwrap_or_default()])
         .args([width.to_string(), height.to_string()])
         .arg(console::host_program().unwrap_or_default())
         .arg(&command.program)
         .args(&command.args)
         .current_dir(&command.folder)
-        // Windows Terminal shows all colors, but does not say so.
-        .env("COLORTERM", "truecolor")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(DETACHED_PROCESS)
         .spawn()
 }
 
@@ -159,9 +155,8 @@ struct Order {
     /// Unknown for a new chat.
     id: Option<String>,
     size: Size,
-    // See `Console::new`.
+    // See `Console::open`.
     host: Option<PathBuf>,
-    copies: Option<PathBuf>,
     program: PathBuf,
     args: Vec<OsString>,
 }
@@ -179,7 +174,6 @@ impl Order {
             id: (!id.is_empty()).then_some(id),
             size,
             host: (!host.is_empty()).then(|| host.into()),
-            copies: console::copies(),
             program: args.next()?.into(),
             args: args.collect(),
         })
@@ -189,17 +183,7 @@ impl Order {
 /// The whole life of a holder. `args` come after `ARGUMENT`.
 pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
     let order = Order::new(args).ok_or("only simplePicker itself uses this argument")?;
-    let pipes = || {
-        let (orders, news) = (io::stdin(), io::stdout());
-        // Otherwise the console would get them too and keep them open after the holder has ended.
-        console::inherit(&orders, false)?;
-        console::inherit(&news, false)?;
-        // Without the buffers of the standard ones.
-        let orders = orders.as_handle().try_clone_to_owned()?;
-        let news = news.as_handle().try_clone_to_owned()?;
-        io::Result::Ok((orders.into(), news.into()))
-    };
-    let (orders, news) = pipes().map_err(|e| e.to_string())?;
+    let (orders, news) = system::pipes().map_err(|e| e.to_string())?;
     let roots = Roots::from_env();
     hold(&order, orders, news, roots.as_ref(), &PATIENCE);
     Ok(())
@@ -209,7 +193,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
 struct Chat {
     /// `None` when it is closed.
     console: Mutex<Option<Console>>,
-    /// The process of the console, if it is known.
+    /// See `console::host`, if it is known.
     host: OnceLock<u32>,
     /// What is typed for the agent. It consists of whole sequences: the console takes a part of
     /// one for a key.
@@ -246,10 +230,7 @@ fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 fn hold(order: &Order, orders: File, mut news: File, roots: Option<&Roots>, patience: &Patience) {
     let name = order.program.file_stem().unwrap_or_default().display();
     let start = || {
-        let (keys, input) = io::pipe()?;
-        let (picture, output) = io::pipe()?;
-        let (host, copies) = (order.host.as_deref(), order.copies.as_deref());
-        let console = Console::new(order.size, host, copies, &keys, &output)?;
+        let (console, input, picture) = Console::open(order.size, order.host.as_deref())?;
         let agent = console.start(&order.program, &order.args)?;
         io::Result::Ok((console, agent, input, picture))
     };
@@ -262,7 +243,7 @@ fn hold(order: &Order, orders: File, mut news: File, roots: Option<&Roots>, pati
     };
     let (typed, to_type) = mpsc::channel();
     // The console may not read this for a while, and nobody else should have to wait for that.
-    thread::spawn(move || type_in(OwnedHandle::from(input).into(), &to_type));
+    thread::spawn(move || type_in(&input, &to_type));
     let chat = &Chat {
         console: Mutex::new(Some(console)),
         host: OnceLock::new(),
@@ -321,12 +302,10 @@ fn hold(order: &Order, orders: File, mut news: File, roots: Option<&Roots>, pati
     });
 }
 
-/// The console reads 4 KB at once. So that it does not get only a part of a sequence, it has to have
-/// read everything before there is more.
-fn type_in(mut pipe: File, input: &Receiver<Vec<u8>>) {
+fn type_in(console: &File, input: &Receiver<Vec<u8>>) {
     for piece in input {
         // This fails only when the agent has ended.
-        let _ = pipe.write_all(&piece).and_then(|()| pipe.sync_all());
+        let _ = console::type_in(console, &piece);
     }
 }
 
@@ -334,6 +313,15 @@ impl Chat {
     /// This cannot fail: the other end is there as long as the chat.
     fn type_in(&self, input: Vec<u8>) {
         let _ = self.input.send(input);
+    }
+
+    /// Tells the agent whether its window has the focus. Windows keeps this from an agent that does
+    /// not want to know it, on Linux it would look like something typed.
+    fn focus(&self, is_there: bool) {
+        if cfg!(windows) || lock(&self.view).asked.wants_focus() {
+            let sequence = if is_there { b"\x1b[I" } else { b"\x1b[O" };
+            self.type_in(sequence.to_vec());
+        }
     }
 
     fn resize(&self, size: Size) {
@@ -344,7 +332,7 @@ impl Chat {
     }
 
     /// Passes on what the agent draws until it has ended.
-    fn draw(&self, mut picture: PipeReader) {
+    fn draw(&self, mut picture: impl Read) {
         let mut data = vec![0; 64 * 1024];
         while let Ok(len @ 1..) = picture.read(&mut data) {
             let mut view = lock(&self.view);
@@ -360,9 +348,6 @@ impl Chat {
 
     /// Does what it is told until simplePicker is closed or does not need the chat any more.
     fn obey(&self, mut orders: File, mut size: Size) {
-        // Agents can see whether their window has the focus.
-        const FOCUS: &[u8] = b"\x1b[I";
-        const NO_FOCUS: &[u8] = b"\x1b[O";
         while let Ok(order) = Message::receive(&mut orders) {
             match order {
                 Message::Input(input) => self.type_in(input),
@@ -383,7 +368,7 @@ impl Chat {
                     view.is_shown = true;
                     view.left = None;
                     drop(view);
-                    self.type_in(FOCUS.to_vec());
+                    self.focus(true);
                     size = new;
                     self.resize(size);
                 }
@@ -394,7 +379,7 @@ impl Chat {
                     let is_alternate = view.asked.is_alternate;
                     view.tell(Message::Hidden(is_alternate));
                     drop(view);
-                    self.type_in(NO_FOCUS.to_vec());
+                    self.focus(false);
                     // So that it changes again when the chat is shown.
                     size.0 = size.0.saturating_sub(1).max(1);
                     self.resize(size);
@@ -576,11 +561,13 @@ fn how(name: &str, status: ExitStatus, is_shown: bool) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::PipeReader;
 
     use rusqlite::Connection;
 
     use super::*;
-    use crate::sources::{self, TempDir};
+    use crate::sources::{self, TempDir, script};
+    use crate::system::Handle;
     use crate::terminal::RESET;
 
     #[test]
@@ -651,10 +638,8 @@ mod tests {
 
     impl Held {
         /// The agent is a script, its folder is also the home folder.
-        fn new(dir: &TempDir, script: &str, id: &str) -> Self {
-            let program = dir.0.join("agent.cmd");
-            fs::write(&program, format!("@echo off\r\n{script}")).unwrap();
-            Self::with(dir, program, id)
+        fn new(dir: &TempDir, lines: &str, id: &str) -> Self {
+            Self::with(dir, script(dir, "agent", lines), id)
         }
 
         fn with(dir: &TempDir, program: PathBuf, id: &str) -> Self {
@@ -669,15 +654,14 @@ mod tests {
                 id: Some(id.to_owned()),
                 size: (60, 10),
                 host: None,
-                copies: None,
                 program,
                 args: Vec::new(),
             };
             let roots = sources::roots(&dir.0);
             let [orders, from_here, to_here] = [
-                OwnedHandle::from(orders),
-                OwnedHandle::from(from_here),
-                OwnedHandle::from(to_here),
+                Handle::from(orders),
+                Handle::from(from_here),
+                Handle::from(to_here),
             ]
             .map(File::from);
             let holder = thread::spawn(move || {
@@ -745,10 +729,37 @@ mod tests {
         }
     }
 
-    /// Repeats what is typed, also in a file.
-    const ECHO: &str = ":next\r\nset line=\r\nset /p line=\r\necho [%line%]\r\n\
-        echo [%line%]>>\"%~dp0seen\"\r\n\
-        if not \"%line%\"==\"end\" goto next\r\nexit /b 7\r\n";
+    /// Repeats what is typed, also in a file. On Linux it draws everything again when the size of its
+    /// window changes, as agents do. On Windows the console does that.
+    const ECHO: &str = if cfg!(windows) {
+        ":next\n\
+        set line=\n\
+        set /p line=\n\
+        echo [%line%]\n\
+        echo [%line%]>>\"%~dp0seen\"\n\
+        if not \"%line%\"==\"end\" goto next\n\
+        exit /b 7"
+    } else {
+        "seen=$(dirname \"$0\")/seen\n\
+        size=$(stty size)\n\
+        while sleep 0.02; do\n\
+        new=$(stty size < /dev/tty)\n\
+        [ \"$new\" = \"$size\" ] || cat \"$seen\"\n\
+        size=$new\n\
+        done &\n\
+        while read -r line; do\n\
+        echo \"[$line]\"\n\
+        echo \"[$line]\" >> \"$seen\"\n\
+        [ \"$line\" = end ] && exit 7\n\
+        done"
+    };
+
+    /// How it ends.
+    const SEVEN: &str = if cfg!(windows) {
+        "agent ended with exit code: 7."
+    } else {
+        "agent ended with exit status: 7."
+    };
 
     #[test]
     fn the_agent_goes_on_while_its_chat_is_hidden() {
@@ -762,33 +773,38 @@ mod tests {
         held.order(Message::Input(b"two\r".to_vec()));
         let start = Instant::now();
         while !fs::read_to_string(dir.0.join("seen"))
-            .unwrap()
+            .unwrap_or_default()
             .contains("[two]")
         {
             assert!(start.elapsed() < Duration::from_secs(10));
             thread::sleep(Duration::from_millis(5));
         }
-        held.order(Message::Show((60, 10)));
-        let seen = held.see("[two]");
-        // Nothing was told about it before.
+        // With another size, because the script looks at it only from time to time.
+        held.order(Message::Show(if cfg!(windows) {
+            (60, 10)
+        } else {
+            (70, 10)
+        }));
+        // Everything is drawn again, and nothing was told about it before.
+        let seen = held.see("[one]");
         assert!(seen.starts_with(RESET), "{seen:?}");
-        assert!(seen.contains("[one]"), "{seen:?}");
+        if !seen.contains("[two]") {
+            held.see("[two]");
+        }
         held.order(Message::Input(b"end\r".to_vec()));
-        assert_eq!(
-            held.end(),
-            "agent ended with exit code: 7. Quit to see what it has printed."
-        );
+        let expected = format!("{SEVEN} Quit to see what it has printed.");
+        assert_eq!(held.end(), expected);
     }
 
     #[test]
     fn tells_how_the_agent_has_ended() {
         let dir = TempDir::new("hold-end");
-        assert_eq!(Held::new(&dir, "exit /b 0\r\n", "one").end(), "");
+        assert_eq!(Held::new(&dir, "exit 0", "one").end(), "");
         // Nobody has seen what it has printed.
         let mut held = Held::new(&dir, ECHO, "one");
         held.order(Message::Hide(Said::Sent));
         held.order(Message::Input(b"end\r".to_vec()));
-        assert_eq!(held.end(), "agent ended with exit code: 7.");
+        assert_eq!(held.end(), SEVEN);
         let error = Held::with(&dir, dir.0.join("gone.exe"), "one").end();
         assert!(error.starts_with("cannot start gone: "), "{error}");
     }
@@ -812,8 +828,7 @@ mod tests {
     fn closes_a_chat_that_nobody_needs() {
         let dir = TempDir::new("hold-close");
         let window = windows(&dir);
-        let program = dir.0.join("agent.cmd");
-        fs::write(&program, format!("@echo off\r\n{ECHO}")).unwrap();
+        let program = script(&dir, "agent", ECHO);
         let silent = Duration::from_millis(300);
         for (id, said, is_needed) in [
             ("idle", Said::Sent, false),

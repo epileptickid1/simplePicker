@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::DefaultTerminal;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::terminal::{self, EndSynchronizedUpdate, EnterAlternateScreen};
 use ratatui::crossterm::{execute, style::ResetColor};
 use ratatui::layout::Rect;
@@ -25,15 +25,19 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
-use crate::bell::{Bell, Record};
-use crate::chat::{self, Chat, New, Stage, Typed, Visits};
+use crate::art::Picture;
+use crate::chat::{self, Chat, New, Typed, Visits};
 use crate::session::{Agent, Log, Session, Status, comparable};
 use crate::sources::memory::{Found, Memory};
 use crate::sources::{self, Roots};
 use crate::status::{self, Open, Report};
-use crate::terminal::{Held, HotKey, Input, Key, Said, hot_key, modifiers};
+use crate::system::bell::Bell;
+use crate::system::stage::{self, Stage};
+use crate::system::{console, trash};
+use crate::terminal::{Held, HotKey, Input, Key, Press, Said, hot_key};
 use crate::theme::{self, Theme};
-use crate::{console, launch, search, slide, trash};
+use crate::update::{self, Version};
+use crate::{launch, search, slide};
 
 const TABS: [(&str, Option<Status>); 5] = [
     ("All", None),
@@ -101,6 +105,7 @@ pub fn run(roots: Roots) -> io::Result<()> {
         let hook = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
             if thread::current().name() == Some("main") {
+                chat::write(stage::NO_LIST.as_bytes());
                 hook(info);
             } else {
                 failed(News::Failed(info.to_string()));
@@ -112,6 +117,7 @@ pub fn run(roots: Roots) -> io::Result<()> {
             app.theme = theme::load(file);
         }
         let memory = Arc::default();
+        chat::write(stage::LIST.as_bytes());
         loop {
             app.reading = true;
             app.round += 1;
@@ -147,7 +153,7 @@ pub fn run(roots: Roots) -> io::Result<()> {
             }
             app.came_back();
             stage.give_back_keys();
-            app.leave_out(&bell.take()?);
+            app.leave_out(&bell.take()?.text);
             if mem::take(&mut app.slides) {
                 let mut list = Buffer::empty(terminal.size()?.into());
                 app.draw(&mut list);
@@ -155,11 +161,15 @@ pub fn run(roots: Roots) -> io::Result<()> {
             }
             drop(stage);
             execute!(io::stdout(), ResetColor, EnterAlternateScreen)?;
-            terminal.clear()?;
+            chat::write(stage::LIST.as_bytes());
+            // This clears it. `clear` would also ask where the cursor is, and on Linux the answer
+            // comes in between the keys.
+            terminal.resize(terminal.size()?.into())?;
             terminal.draw(|frame| app.draw(frame.buffer_mut()))?;
             execute!(io::stdout(), EndSynchronizedUpdate)?;
         }
     });
+    chat::write(stage::NO_LIST.as_bytes());
     // Nothing more can be done if this fails.
     let _ = ratatui::try_restore();
     result
@@ -212,6 +222,8 @@ enum News {
     Statuses(usize, Agent, Report),
     /// See `Chat::key`.
     Chat(usize, chat::Event),
+    /// See `update::look`.
+    Update(Version),
     Failed(String),
 }
 
@@ -251,6 +263,13 @@ fn follow(
             told.look(&roots, all, &tell);
             if last_full.is_none() {
                 tell(News::End);
+                crate::give_memory_back();
+            }
+            if told.next_update.is_none_or(|at| now >= at) {
+                told.next_update = Some(now + update::LOOK_EVERY);
+                let tell = tell.clone();
+                // A download takes a while, and most of the time there is nothing to do.
+                thread::spawn(move || update::look().map(|version| tell(News::Update(version))));
             }
             if all {
                 last_full = Some(now);
@@ -269,6 +288,8 @@ struct Told {
     memory: Memory,
     /// Also when a session may be read again.
     sessions: HashMap<Id, (Found, Instant)>,
+    /// When to look for a new version of simplePicker.
+    next_update: Option<Instant>,
 }
 
 impl Told {
@@ -436,6 +457,8 @@ struct App {
     theme: &'static Theme,
     /// Where the name of the theme is kept.
     theme_file: Option<PathBuf>,
+    /// What is behind the list, if the theme has something.
+    picture: Option<Picture>,
     items: Vec<Item>,
     /// The sessions are still being read.
     reading: bool,
@@ -471,6 +494,8 @@ struct App {
     new_chat: Option<NewChat>,
     /// When a session was deleted last.
     deleted: Option<Instant>,
+    /// The version that starts next time, if it is not this one.
+    update: Option<Version>,
 
     /// The chats that are open here, oldest first.
     chats: Vec<Chat>,
@@ -496,6 +521,7 @@ impl App {
             roots,
             theme: &theme::THEMES[0],
             theme_file: None,
+            picture: None,
             items: Vec::new(),
             reading: true,
             round: 0,
@@ -518,6 +544,7 @@ impl App {
             enter_is_down: false,
             new_chat: None,
             deleted: None,
+            update: None,
             chats: Vec::new(),
             opened: 0,
             last_chat: None,
@@ -540,7 +567,7 @@ impl App {
             terminal.draw(|frame| self.draw(frame.buffer_mut()))?;
             // The age of sessions changes even if nothing else does.
             let redraw = Instant::now() + Duration::from_secs(20);
-            while !self.hear(news) && bell.peek()?.is_none() {
+            while !self.hear(news) && bell.is_empty()? {
                 let left = redraw.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     break;
@@ -550,16 +577,11 @@ impl App {
             let mut action = self.go_on();
             // All keys at once: a held key must not lag behind.
             while matches!(action, Action::Stay)
-                && let Some(record) = bell.peek()?
+                && let Some(press) = bell.next()?
             {
-                // This takes one record. It does not tell the place of the key.
-                let event = match event::poll(Duration::ZERO)? {
-                    true => Some(event::read()?),
-                    false => None,
-                };
-                action = match (self.hot_key(record), event) {
+                action = match (self.hot_key(press), press.key) {
                     (Some(action), _) => action,
-                    (None, Some(Event::Key(key))) if !self.is_late(record) => self.key(key),
+                    (None, Some(key)) if !self.is_late(press) => self.key(key),
                     _ => Action::Stay,
                 };
             }
@@ -582,16 +604,18 @@ impl App {
     }
 
     /// What a hot key does in the list. `None` if this is another key.
-    fn hot_key(&mut self, record: Record) -> Option<Action> {
-        const CTRL: u32 = 0xc;
-        const OTHERS: u32 = 0x13;
-        let (place, (alt, others)) = (record.place.into(), modifiers(record.state));
-        if record.key()? {
-            let is_ctrl = record.state & CTRL != 0 && record.state & OTHERS == 0;
+    fn hot_key(&mut self, press: Press) -> Option<Action> {
+        let Press {
+            place, modifiers, ..
+        } = press;
+        if press.is_down {
+            let is_ctrl = modifiers == KeyModifiers::CONTROL;
             if let (true, Some(HotKey::Chat(number))) = (is_ctrl, hot_key(place, true, false)) {
                 self.give_number(number);
                 return Some(Action::Stay);
             }
+            let alt = modifiers.contains(KeyModifiers::ALT);
+            let others = modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SHIFT);
             let key = hot_key(place, alt, others)?;
             let is_new = self.held.press(place, Instant::now());
             let chat = is_new.then(|| self.chat_for(key)).flatten();
@@ -605,17 +629,15 @@ impl App {
     /// Whether this was meant for the last chat, but has come right after it: an answer of the
     /// terminal to the agent. Or, if the agent has ended, any key: the last of several quick Ctrl+C
     /// must not close the picker.
-    fn is_late(&self, record: Record) -> bool {
+    fn is_late(&self, press: Press) -> bool {
         let has_ended = self.chat_for(HotKey::List).is_none();
-        self.left.is_some_and(|at| at.elapsed() < QUIET) && (record.is_sent() || has_ended)
+        self.left.is_some_and(|at| at.elapsed() < QUIET) && (press.is_sent || has_ended)
     }
 
     /// The same for what has come before the list is back.
-    fn leave_out(&mut self, records: &[Record]) {
+    fn leave_out(&mut self, text: &str) {
         self.left = Some(Instant::now());
-        let mut typed = Typed::default();
-        typed.add(records);
-        self.let_go(chat::parts(&typed.take(true)));
+        self.let_go(chat::parts(text));
     }
 
     /// Nobody gets these keys. But one that was held down may be let go of.
@@ -733,15 +755,15 @@ impl App {
             if !self.chats[n].is_shown() {
                 self.chats[n].show(size);
             }
-            let records = bell.take()?;
-            if records.iter().any(Record::is_size) {
+            let taken = bell.take()?;
+            if taken.is_size {
                 size = terminal::size()?;
                 self.chats[n].resize(size);
             }
             let now = Instant::now();
-            if !records.is_empty() {
+            if !taken.text.is_empty() {
                 last_typed = now;
-                typed.add(&records);
+                typed.add(&taken.text);
             }
             let text = typed.take(now - last_typed >= AT_ONCE);
             let mut input = Vec::new();
@@ -850,6 +872,7 @@ impl App {
                 News::Gone(id) => self.items.retain(|item| item.id() != id),
                 News::End => self.reading = false,
                 News::Chat(key, event) => self.follow_chat(key, event),
+                News::Update(version) => self.update = Some(version),
                 News::Failed(reason) => {
                     self.reading = false;
                     // The first failure is the cause of the others.
@@ -1137,10 +1160,14 @@ impl App {
 
     fn key(&mut self, key: KeyEvent) -> Action {
         if key.code == KeyCode::Enter {
-            let was_down = mem::replace(&mut self.enter_is_down, key.kind != KeyEventKind::Release);
+            // Terminals on Linux seldom tell when it is let go of. There `Bell` finds out which
+            // ones are repeated.
+            let is_down = cfg!(windows) && key.kind != KeyEventKind::Release;
+            let was_down = mem::replace(&mut self.enter_is_down, is_down);
+            let is_held = was_down || key.kind == KeyEventKind::Repeat;
             // A held key is one Enter: it does not answer the question that it has caused. And
             // the second of two quick ones does not open the session next to a deleted one.
-            if was_down || self.deleted.is_some_and(|at| at.elapsed() < QUIET) {
+            if is_held || self.deleted.is_some_and(|at| at.elapsed() < QUIET) {
                 return Action::Stay;
             }
         }
@@ -1319,18 +1346,14 @@ impl App {
         if confirmed.is_some() && !self.checking {
             return Action::Delete(id, files);
         }
-        let question = match (self.checking, is_known) {
-            (true, _) => "Checking whether this session is open…\nEsc: cancel",
-            (_, true) => {
-                "Delete this session?\n\
-                Enter: move it to the Recycle Bin   Esc: cancel"
-            }
+        let choice = format!("Enter: move it to the {}   Esc: cancel", trash::NAME);
+        self.message = Some(match (self.checking, is_known) {
+            (true, _) => "Checking whether this session is open…\nEsc: cancel".to_owned(),
+            (_, true) => format!("Delete this session?\n{choice}"),
             (_, false) => {
-                "Delete this session? Make sure that it is not open anywhere.\n\
-                Enter: move it to the Recycle Bin   Esc: cancel"
+                format!("Delete this session? Make sure that it is not open anywhere.\n{choice}")
             }
-        };
-        self.message = Some(question.to_owned());
+        });
         self.asked = Some((Wish::Delete, id));
         Action::Stay
     }
@@ -1377,8 +1400,8 @@ impl App {
         Some(reason)
     }
 
-    /// The files of a session have been moved to the Recycle Bin, or not. Each of them is there
-    /// on its own.
+    /// The files of a session have been moved to the trash, or not. Each of them is there on its
+    /// own.
     fn forget(&mut self, id: &Id, files: usize, result: Result<(), String>) {
         self.deleted = Some(Instant::now());
         self.message = Some(match result {
@@ -1387,11 +1410,14 @@ impl App {
                 self.refresh();
                 // The next session takes its place.
                 self.select(self.selected);
+                let trash = trash::NAME;
                 match files {
-                    1 => "Deleted. You can restore it from the Recycle Bin.".to_owned(),
-                    _ => format!(
-                        "Deleted. To restore it, take all {files} items back from the Recycle Bin."
-                    ),
+                    1 => format!("Deleted. You can restore it from the {trash}."),
+                    _ => {
+                        format!(
+                            "Deleted. To restore it, take all {files} items back from the {trash}."
+                        )
+                    }
                 }
             }
             Err(reason) => reason,
@@ -1587,6 +1613,11 @@ impl App {
                 put(buf, left + 3, y, right - 2, line);
             }
         }
+        if let (Some(art), Some(back)) = (theme.art, theme.base.bg) {
+            art.paint(&mut self.picture, buf, Rect::new(1, 5, left, rows), back);
+        } else {
+            self.picture = None;
+        }
         for (y, line) in (6 + rows..height).zip(self.footer(width.into())) {
             put(buf, 0, y, width, line);
         }
@@ -1615,10 +1646,20 @@ impl App {
         let name = " simplePicker  ";
         let filters = format!("  {scope} · agent: {agent} ");
         let room = width.saturating_sub(text_width(name) + text_width(&filters));
+        let update = self.update.map(|v| format!("  next start: version {v}"));
+        // A narrow window has no place for both, and the folder is what you need.
+        let update = update.filter(|text| text_width(text) + 10 <= room);
+        let update = update.unwrap_or_default();
+        let room = room - text_width(&update);
         let here = fit_end(&short(&self.here), room);
         let gap = " ".repeat(room.saturating_sub(text_width(&here)));
-        let rest = Span::styled(here + &gap + &filters, self.theme.dim);
-        Line::from(vec![name.bold(), rest])
+        let dim = self.theme.dim;
+        Line::from(vec![
+            name.bold(),
+            Span::styled(here + &gap, dim),
+            Span::styled(update, self.theme.message),
+            Span::styled(filters, dim),
+        ])
     }
 
     fn tabs(&self, wide: bool) -> Line<'static> {
@@ -2077,9 +2118,9 @@ fn full(here: &Path, typed: &str) -> Result<PathBuf, String> {
 }
 
 /// Where the last name of a path starts.
-fn last_name(path: &str) -> usize {
-    let slashes = ['\\', '/'];
-    let slash = path.trim_end_matches(slashes).rfind(slashes);
+fn last_name(typed: &str) -> usize {
+    let typed = typed.trim_end_matches(path::is_separator);
+    let slash = typed.rfind(path::is_separator);
     slash.map_or(0, |slash| slash + 1)
 }
 
@@ -2109,7 +2150,26 @@ mod tests {
     use crate::sources::{TempDir, fixture};
     use crate::theme::THEMES;
 
-    const HERE: &str = r"C:\dev\simplePicker";
+    const HERE: &str = if cfg!(windows) {
+        r"C:\dev\simplePicker"
+    } else {
+        "/c/dev/simplePicker"
+    };
+
+    /// An Enter that is held down. On Windows it looks like a new one.
+    const HELD: KeyEventKind = if cfg!(windows) {
+        KeyEventKind::Press
+    } else {
+        KeyEventKind::Repeat
+    };
+
+    /// A text with paths as they are on this system. It is as long as before.
+    fn local(text: &str) -> String {
+        match cfg!(windows) {
+            true => text.to_owned(),
+            false => text.replace(r"C:\", "/c/").replace('\\', "/"),
+        }
+    }
     const DAY: u64 = 24 * 60;
 
     /// A made-up session, last active some minutes ago.
@@ -2118,7 +2178,7 @@ mod tests {
             agent,
             id: format!("{title}-{minutes}"),
             title: title.to_owned(),
-            cwd: PathBuf::from(folder),
+            cwd: PathBuf::from(local(folder)),
             branch: None,
             updated: SystemTime::now() - Duration::from_secs(minutes * 60 + 5),
             logs: Vec::new(),
@@ -2177,7 +2237,8 @@ mod tests {
     fn start(app: &mut App, new: New) -> usize {
         let key = app.opened;
         app.opened += 1;
-        let nowhere = fs::File::options().write(true).open("NUL").unwrap();
+        let nowhere = ["/dev/null", "NUL"][usize::from(cfg!(windows))];
+        let nowhere = fs::File::options().write(true).open(nowhere).unwrap();
         app.add_chat(Chat::new(key, new, nowhere));
         app.chats.last_mut().unwrap().visits.end();
         app.came_back();
@@ -2342,7 +2403,7 @@ mod tests {
  Shift+Enter new chat  Del delete  ←→ status  ^G group: project  ^T theme: dark";
         assert_eq!(
             screen(&mut mock_up(), 100, 21),
-            wide.trim_start_matches('\n')
+            local(wide).trim_start_matches('\n')
         );
 
         // A narrow window has no preview. Without groups each session has its project.
@@ -2362,7 +2423,24 @@ mod tests {
 └────────────────────────────────────────────────────────────┘
  ↑↓ move  Enter resume  Tab scope  Shift+Tab agent  Esc quit
  Shift+Enter new chat  Del delete  ←→ status  ^G group: none";
-        assert_eq!(screen(&mut app, 62, 13), narrow.trim_start_matches('\n'));
+        assert_eq!(
+            screen(&mut app, 62, 13),
+            local(narrow).trim_start_matches('\n')
+        );
+    }
+
+    #[test]
+    fn tells_about_a_new_version() {
+        let mut app = mock_up();
+        let before = screen(&mut app, 62, 13);
+        assert!(hear(&mut app, News::Update("2.1.0".parse().unwrap())));
+        let screen_now = screen(&mut app, 100, 13);
+        let expected = local(r" simplePicker  C:\dev\simplePicker") + &" ".repeat(11);
+        let expected = expected + "  next start: version 2.1.0  all projects · agent: all";
+        assert_eq!(screen_now.lines().next(), Some(&*expected));
+        let buf = draw(&mut app, 100, 13);
+        assert_eq!(cell(&buf, "next start").fg, app.theme.message);
+        assert_eq!(screen(&mut app, 62, 13), before);
     }
 
     #[test]
@@ -2476,21 +2554,31 @@ mod tests {
 
     #[test]
     fn groups_by_folder() {
+        // Windows does not distinguish letter case and slashes.
+        let (drive, here, name, api) = match cfg!(windows) {
+            true => (
+                r"D:\",
+                r"c:/DEV/simplepicker/",
+                "simplepicker",
+                r"c:\dev\API",
+            ),
+            false => ("/", "/c/dev/simplePicker/", "simplePicker", "/c/dev/api/"),
+        };
         let mut app = app(vec![
             item(Agent::Agy, r"C:\dev\api", 1, "newest", &[]),
             item(Agent::Agy, r"C:\work\api", 2, "namesake", &[]),
-            item(Agent::Agy, r"D:\", 3, "drive", &[]),
+            item(Agent::Agy, drive, 3, "drive", &[]),
             item(Agent::Agy, "", 4, "nowhere", &[]),
-            item(Agent::Agy, r"c:/DEV/simplepicker/", 5, "here", &[]),
+            item(Agent::Agy, here, 5, "here", &[]),
             item(Agent::Agy, HERE, 6, "here-too", &[]),
-            item(Agent::Agy, r"c:\dev\API", 7, "older", &[]),
+            item(Agent::Agy, api, 7, "older", &[]),
         ]);
         #[rustfmt::skip]
         assert_eq!(listed(&app), [
-            "# simplepicker (current)", "here", "here-too",
-            r"# api C:\dev\api", "newest", "older",
-            r"# api C:\work\api", "namesake",
-            r"# D:\", "drive",
+            &*format!("# {name} (current)"), "here", "here-too",
+            &*local(r"# api C:\dev\api"), "newest", "older",
+            &*local(r"# api C:\work\api"), "namesake",
+            &*format!("# {drive}"), "drive",
             "# (no folder)", "nowhere",
         ]);
         press(&mut app, KeyCode::Down);
@@ -2592,7 +2680,11 @@ mod tests {
 
     /// This folder cannot exist, so nothing is started.
     const GONE: &str = r"C:\dev\<gone>";
-    const OPENED: &str = r"folder not found: C:\dev\<gone>";
+    const OPENED: &str = if cfg!(windows) {
+        r"folder not found: C:\dev\<gone>"
+    } else {
+        "folder not found: /c/dev/<gone>"
+    };
 
     #[test]
     fn asks_before_opening_an_open_session() {
@@ -2851,12 +2943,23 @@ mod tests {
         assert_eq!(app.counts, [1, 0, 0, 1, 0]);
     }
 
-    fn record(place: u16, is_alt: bool, is_down: bool) -> Record {
-        Record::of_key(1, place, 0, if is_alt { 2 } else { 0 }, is_down)
+    fn pressed(place: u32, modifiers: KeyModifiers, is_down: bool) -> Press {
+        Press {
+            place,
+            modifiers,
+            is_down,
+            is_sent: false,
+            key: None,
+        }
+    }
+
+    fn record(place: u32, is_alt: bool, is_down: bool) -> Press {
+        let alt = [KeyModifiers::NONE, KeyModifiers::ALT][usize::from(is_alt)];
+        pressed(place, alt, is_down)
     }
 
     /// Where a hot key leads. The key is let go of afterwards.
-    fn hot(app: &mut App, place: u16) -> Option<usize> {
+    fn hot(app: &mut App, place: u32) -> Option<usize> {
         let action = app.hot_key(record(place, place != 88, true)).unwrap();
         assert!(app.hot_key(record(place, false, false)).is_none());
         match action {
@@ -2884,7 +2987,7 @@ mod tests {
         }
         // The digits from 1 to 0, there is nothing for the last two.
         for n in 0..10 {
-            assert_eq!(hot(&mut app, n as u16 + 2), Some(n));
+            assert_eq!(hot(&mut app, n as u32 + 2), Some(n));
         }
         let numbers = |app: &App| -> Vec<_> { app.chats.iter().map(|chat| chat.number).collect() };
         assert_eq!(numbers(&app)[9..], [Some(10), None, None]);
@@ -2925,7 +3028,7 @@ mod tests {
             command: launch::new_chat(Path::new("agent"), Path::new("folder")),
             is_only_here: true,
         };
-        let orders = std::os::windows::io::OwnedHandle::from(orders);
+        let orders = crate::system::Handle::from(orders);
         app.add_chat(Chat::new(7, new, orders.into()));
         app.came_back();
         let open = Open {
@@ -3015,9 +3118,9 @@ mod tests {
             let place = shown.position(|&i| app.items[i].session.title == title);
             app.selected = place.unwrap();
         };
-        let give = |app: &mut App, title: &str, place: u16| {
+        let give = |app: &mut App, title: &str, place: u32| {
             select(app, title);
-            let action = app.hot_key(Record::of_key(49, place, 0, 8, true));
+            let action = app.hot_key(pressed(place, KeyModifiers::CONTROL, true));
             assert!(matches!(action, Some(Action::Stay)));
         };
         for title in &titles[..11] {
@@ -3040,9 +3143,14 @@ mod tests {
         give(&mut app, "chat11", 2);
         assert!(app.message.take().unwrap().starts_with("Only open chats"));
         // With other keys it means something else.
-        for state in [0, 2, 8 | 0x10, 1 | 8] {
-            let key = Record::of_key(49, 12, 0, state, true);
-            assert!(app.hot_key(key).is_none());
+        const CONTROL: KeyModifiers = KeyModifiers::CONTROL;
+        for modifiers in [
+            KeyModifiers::NONE,
+            KeyModifiers::ALT,
+            CONTROL | KeyModifiers::SHIFT,
+            CONTROL | KeyModifiers::ALT,
+        ] {
+            assert!(app.hot_key(pressed(12, modifiers, true)).is_none());
         }
         assert_eq!(numbers(&app)[..3], [Some(5), Some(2), Some(1)]);
     }
@@ -3103,12 +3211,15 @@ mod tests {
     #[test]
     fn late_input_of_a_chat_is_not_for_the_list() {
         let mut app = app(vec![item(Agent::Agy, GONE, 1, "one", &[])]);
-        let key = Record::of_key(67, 46, 3, 8, true);
-        let answer = Record::of_key(0, 0, 27, 0, true);
+        let key = pressed(46, KeyModifiers::CONTROL, true);
+        let answer = Press {
+            is_sent: true,
+            ..pressed(0, KeyModifiers::NONE, true)
+        };
         assert!(!app.is_late(key) && !app.is_late(answer));
         let chat = open(&mut app);
         app.held.press(41, Instant::now());
-        app.leave_out(&[Record::of_key(192, 41, 96, 2, false)]);
+        app.leave_out("\x1b[192;41;96;0;2;1_");
         assert!(app.held.press(41, Instant::now()), "it was let go of");
         assert!(!app.is_late(key) && app.is_late(answer));
         // The agent has ended instead.
@@ -3293,7 +3404,8 @@ mod tests {
     fn opens_an_unread_session_in_its_last_folder() {
         let dir = TempDir::new("tui-unread");
         let log = dir.0.join("rollout.jsonl");
-        let line = r#"{"type":"turn_context","payload":{"cwd":"C:\\dev\\<moved>"}}"#;
+        let moved = json!({"cwd": local(r"C:\dev\<moved>")});
+        let line = json!({"type": "turn_context", "payload": moved}).to_string();
         fs::write(&log, line).unwrap();
         let mut unread = item(Agent::Codex, r"C:\dev\<old>", 1, "unread", &[]);
         unread.prompts = None;
@@ -3304,7 +3416,7 @@ mod tests {
         let mut app = app(vec![unread]);
         press(&mut app, KeyCode::Enter);
         let message = app.message.as_deref();
-        assert_eq!(message, Some(r"folder not found: C:\dev\<moved>"));
+        assert_eq!(message, Some(&*local(r"folder not found: C:\dev\<moved>")));
     }
 
     /// Two sessions of each of these agents, the first one is selected. Their logs exist.
@@ -3337,7 +3449,11 @@ mod tests {
         format!("01a20000-0000-7000-8000-0000000000{n:02}")
     }
 
-    const DELETE: &str = "Delete this session?\nEnter: move it to the Recycle Bin   Esc: cancel";
+    const DELETE: &str = if cfg!(windows) {
+        "Delete this session?\nEnter: move it to the Recycle Bin   Esc: cancel"
+    } else {
+        "Delete this session?\nEnter: move it to the Trash   Esc: cancel"
+    };
 
     #[test]
     fn deletes_a_session_after_a_question() {
@@ -3369,7 +3485,8 @@ mod tests {
         assert_eq!(app.message.as_deref(), Some("Nothing is deleted: why"));
         app.forget(&id, 1, Ok(()));
         assert_eq!((app.shown.len(), selected(&app)), (1, "two"));
-        let done = "\n Deleted. You can restore it from the Recycle Bin.";
+        let trash = trash::NAME;
+        let done = &format!("\n Deleted. You can restore it from the {trash}.");
         assert!(screen(&mut app, 100, 28).trim_end().ends_with(done));
 
         // The second of two quick Enters is not for the session that is selected now.
@@ -3380,8 +3497,8 @@ mod tests {
         assert_eq!(app.message.as_deref(), Some(OPENED));
 
         app.forget(&(Agent::Claude, "two-50".to_owned()), 7, Ok(()));
-        let done = "Deleted. To restore it, take all 7 items back from the Recycle Bin.";
-        assert_eq!(app.message.as_deref(), Some(done));
+        let done = format!("Deleted. To restore it, take all 7 items back from the {trash}.");
+        assert_eq!(app.message, Some(done));
         assert_eq!((app.shown.len(), app.selected), (0, 0));
         assert!(matches!(press(&mut app, KeyCode::Delete), Action::Stay));
         assert_eq!(app.message, None);
@@ -3392,15 +3509,15 @@ mod tests {
         let dir = TempDir::new("tui-delete-held");
         let mut app = with_logs(&dir, &[Agent::Claude]);
         tell(&mut app, Agent::Claude, &[("one-0", Some(Status::Ready))]);
-        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        for _ in 0..3 {
-            app.key(enter);
+        let enter = |kind| KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, kind);
+        for kind in [KeyEventKind::Press, HELD, HELD] {
+            app.key(enter(kind));
             let message = app.message.as_deref().unwrap();
             assert!(message.starts_with("This session is already open (ready)."));
         }
         // An agent has been started with this Enter, and it was let go of there.
         app.came_back();
-        app.key(enter);
+        app.key(enter(KeyEventKind::Press));
         assert_eq!(app.message.as_deref(), Some(OPENED));
     }
 
@@ -3524,9 +3641,12 @@ mod tests {
         let report = News::Statuses(app.round, Agent::Claude, Report::default());
         hear(&mut app, report);
         app.go_on();
-        let question = "\n Delete this session? Make sure that it is not open anywhere.\n \
-            Enter: move it to the Recycle Bin   Esc: cancel";
-        assert!(screen(&mut app, 62, 28).ends_with(question));
+        let question = format!(
+            "\n Delete this session? Make sure that it is not open anywhere.\n \
+            Enter: move it to the {}   Esc: cancel",
+            trash::NAME
+        );
+        assert!(screen(&mut app, 62, 28).ends_with(&question));
         let action = press(&mut app, KeyCode::Enter);
         assert!(matches!(action, Action::Delete(..)));
     }
@@ -3580,8 +3700,21 @@ mod tests {
             let styles = [theme.base, theme.selected, theme.found];
             known.extend(styles.map(|style| usual(style.fg)));
             let backs = styles.map(|style| usual(style.bg));
-            for cell in draw(&mut app, 100, 28).content() {
-                assert!(known.contains(&cell.fg) && backs.contains(&cell.bg));
+            for (n, cell) in draw(&mut app, 100, 28).content().iter().enumerate() {
+                let (x, y) = (n % 100, n / 100);
+                // Only behind the list there can be a picture.
+                let has_art = theme.art.is_some() && (1..61).contains(&x) && (5..25).contains(&y);
+                let is_art = has_art && matches!(cell.symbol(), "▀" | "·");
+                assert!(
+                    known.contains(&cell.fg) || is_art,
+                    "{}: {x} {y}",
+                    theme.name
+                );
+                assert!(
+                    backs.contains(&cell.bg) || has_art,
+                    "{}: {x} {y}",
+                    theme.name
+                );
             }
             // The key is the same in any layout.
             ctrl(&mut app, 'е');
@@ -3625,7 +3758,7 @@ mod tests {
 └────────────────────────────────────────────────────────────┘
  Enter start  ↑↓ agent  ^Backspace parent folder  Esc cancel";
         let text = screen(&mut app, 62, 11);
-        assert_eq!(text.trim_end(), expected.trim_start_matches('\n'));
+        assert_eq!(text.trim_end(), local(expected).trim_start_matches('\n'));
         let buf = draw(&mut app, 62, 11);
         assert_eq!(cell(&buf, "codex ›").fg, app.theme.agent(Agent::Codex));
 
@@ -3635,16 +3768,16 @@ mod tests {
             (KeyCode::Up, Agent::Kimi),
         ] {
             press(&mut app, key);
-            assert_eq!(prepared(&app), (r"C:\dev\shop-api", agent));
+            assert_eq!(prepared(&app), (&*local(r"C:\dev\shop-api"), agent));
         }
         // What is typed goes into the path.
         press(&mut app, KeyCode::Backspace);
-        assert_eq!(prepared(&app).0, r"C:\dev\shop-ap");
+        assert_eq!(prepared(&app).0, local(r"C:\dev\shop-ap"));
         press_with(&mut app, KeyCode::Backspace, KeyModifiers::CONTROL);
         write(&mut app, "нова");
         ctrl(&mut app, 'g');
-        assert_eq!(prepared(&app).0, r"C:\dev\нова");
-        for _ in 0..3 {
+        assert_eq!(prepared(&app).0, local(r"C:\dev\нова"));
+        for _ in 0..4 {
             press_with(&mut app, KeyCode::Backspace, KeyModifiers::CONTROL);
         }
         assert_eq!(prepared(&app).0, "");
@@ -3691,7 +3824,7 @@ mod tests {
             }
             let chat = app.new_chat.as_ref().unwrap();
             let (before, after) = chat.typed.split_at(chat.cursor);
-            assert_eq!(format!("{before}|{after}"), expected);
+            assert_eq!(format!("{before}|{after}"), local(expected));
         }
 
         // The cursor is always visible, whatever the length of the path.
@@ -3802,7 +3935,7 @@ mod tests {
             (Some(new.clone()), None)
         );
         assert!(new.is_dir());
-        let quoted = format!("\"{}\\\" ", new.display());
+        let quoted = format!("\"{}{}\" ", new.display(), path::MAIN_SEPARATOR);
         assert_eq!(start(&quoted, &[enter]), (Some(new), None));
 
         fs::write(dir.0.join("file"), "").unwrap();
@@ -3827,7 +3960,7 @@ mod tests {
         app.key(key(KeyEventKind::Press));
         app.prepare(agents(&[Agent::Claude]));
         for _ in 0..3 {
-            assert!(matches!(app.key(key(KeyEventKind::Press)), Action::Stay));
+            assert!(matches!(app.key(key(HELD)), Action::Stay));
         }
         assert!(app.new_chat.is_some());
         app.key(key(KeyEventKind::Release));
@@ -4155,7 +4288,7 @@ mod tests {
                 KeyModifiers::NONE,
                 kind,
             ));
-            assert_eq!(app.enter_is_down, is_down);
+            assert_eq!(app.enter_is_down, is_down && cfg!(windows));
         }
     }
 
@@ -4190,6 +4323,7 @@ mod tests {
             item(Agent::Agy, HERE, 4, "", &["", "\n\n"]),
             item(Agent::Agy, HERE, 5, "last", &[&"word ".repeat(999)]),
         ]);
+        app.update = Some(Version::own());
         let widths = [0, 1, 2, 3, 5, 9, 20, 40, 60, 89, 90, 91, 100, 300];
         for key in ["", "g", "漢", "漢g"] {
             for width in widths {
@@ -4280,21 +4414,35 @@ mod tests {
         assert_eq!(fit_end(r"C:\dev\simplePicker", 13), r"…simplePicker");
         let home = env::home_dir().unwrap();
         assert_eq!(short(&home), "~");
-        assert_eq!(short(&home.join("dev").join("x")), r"~\dev\x");
-        assert_eq!(short(Path::new(r"C:\dev")), r"C:\dev");
+        assert_eq!(short(&home.join("dev").join("x")), local(r"~\dev\x"));
+        assert_eq!(short(Path::new(HERE)), HERE);
     }
 
     #[test]
     fn understands_typed_paths() {
         let home = env::home_dir().unwrap();
         let full = |typed| full(Path::new(HERE), typed);
+        let own = match cfg!(windows) {
+            true => [
+                (r"D:\", r"D:\"),
+                (r"c:/dev//x/", r"c:\dev\x"),
+                (r"\dev", r"C:\dev"),
+                (r"..\game", r"C:\dev\game"),
+                (r#" "C:\my project" "#, r"C:\my project"),
+            ],
+            false => [
+                ("/", "/"),
+                ("/dev//x/", "/dev/x"),
+                (r"back\slash", r"/c/dev/simplePicker/back\slash"),
+                ("./x/.", "/c/dev/simplePicker/x"),
+                (r#" "/my project" "#, "/my project"),
+            ],
+        };
+        for (typed, meant) in own {
+            assert_eq!(full(typed), Ok(PathBuf::from(meant)), "{typed}");
+        }
         for (typed, meant) in [
-            (r"D:\", PathBuf::from(r"D:\")),
-            (r"c:/dev//x/", PathBuf::from(r"c:\dev\x")),
-            (r"\dev", PathBuf::from(r"C:\dev")),
             ("sub", Path::new(HERE).join("sub")),
-            (r"..\game", PathBuf::from(r"C:\dev\game")),
-            (r#" "C:\my project" "#, PathBuf::from(r"C:\my project")),
             ("~", home.clone()),
             ("~/dev", home.join("dev")),
             ("~dev", Path::new(HERE).join("~dev")),
@@ -4305,11 +4453,15 @@ mod tests {
             assert!(full(typed).is_err());
         }
 
-        let mut path = r"C:\dev/my project\x\";
-        for left in [r"C:\dev/my project\", "C:\\dev/", "C:\\", "", ""] {
+        let mut path = &*local(r"C:\dev/my project\x\");
+        for left in [r"C:\dev/my project\", r"C:\dev/", r"C:\"] {
             path = &path[..last_name(path)];
-            assert_eq!(path, left);
+            assert_eq!(path, local(left));
         }
+        for _ in 0..2 {
+            path = &path[..last_name(path)];
+        }
+        assert_eq!(path, "");
     }
 
     #[test]

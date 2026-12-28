@@ -388,6 +388,29 @@ pub fn fixture(dir: &str) -> PathBuf {
         .join(dir)
 }
 
+/// A folder that an agent has written with slashes, as this system writes it.
+#[cfg(test)]
+pub fn local(folder: &str) -> String {
+    match cfg!(windows) {
+        true => folder.replace('/', "\\"),
+        false => folder.to_owned(),
+    }
+}
+
+/// A made-up program: some lines for the shell of the system. An old one is replaced.
+#[cfg(test)]
+pub fn script(dir: &TempDir, name: &str, lines: &str) -> PathBuf {
+    #[cfg(windows)]
+    let (file, text) = (
+        dir.0.join(format!("{name}.cmd")),
+        format!("@echo off\n{lines}\n").replace('\n', "\r\n"),
+    );
+    #[cfg(target_os = "linux")]
+    let (file, text) = (dir.0.join(name), format!("#!/bin/sh\n{lines}\n"));
+    crate::system::tests::put_program(&file, text.as_bytes());
+    file
+}
+
 /// A folder that is removed after the test.
 #[cfg(test)]
 pub struct TempDir(pub PathBuf);

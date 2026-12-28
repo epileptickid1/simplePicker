@@ -221,6 +221,14 @@ mod tests {
         sessions
     }
 
+    /// What a link to this folder means on this system.
+    fn local(folder: &str) -> String {
+        match cfg!(windows) {
+            true => folder.to_owned(),
+            false => format!("/{}", folder.replace('\\', "/")),
+        }
+    }
+
     #[test]
     fn lists_only_conversations() {
         // Hidden: a subagent and a conversation without messages.
@@ -232,8 +240,11 @@ mod tests {
         assert_eq!(
             shown,
             [
-                ("TUI layout: две панели", r"C:\dev\simplePicker"),
-                ("лабораторна: комп’ютерні мережі", r"C:\dev\my labs\мережі"),
+                ("TUI layout: две панели", &*local(r"C:\dev\simplePicker")),
+                (
+                    "лабораторна: комп’ютерні мережі",
+                    &local(r"C:\dev\my labs\мережі")
+                ),
                 ("new conversation, not in the cache yet", r"C:\dev\fresh"),
             ]
         );
@@ -281,12 +292,13 @@ mod tests {
         let folder = |uri| folder(uri).map(|p| p.to_str().unwrap().to_owned());
         assert_eq!(
             folder("file:///C:/dev/my%20game").as_deref(),
-            Some(r"C:\dev\my game")
+            Some(&*local(r"C:\dev\my game"))
         );
-        assert_eq!(
-            folder("file://server/share/x").as_deref(),
-            Some(r"\\server\share\x")
-        );
+        let (link, expected) = match cfg!(windows) {
+            true => ("file://server/share/x", r"\\server\share\x"),
+            false => ("file:///home/me/my%20game", "/home/me/my game"),
+        };
+        assert_eq!(folder(link).as_deref(), Some(expected));
         for bad in ["C:/dev", "file:///C:/50%", "file:///%zz", "file:///%FF"] {
             assert_eq!(folder(bad), None, "{bad}");
         }

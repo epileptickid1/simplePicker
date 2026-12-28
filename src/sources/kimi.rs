@@ -163,7 +163,7 @@ pub fn turn(end: &[u8]) -> Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sources::{fixture, list_once};
+    use crate::sources::{fixture, list_once, local};
 
     fn sessions() -> Vec<Session> {
         let mut sessions = list_once(list, &fixture(".kimi-code"));
@@ -181,8 +181,8 @@ mod tests {
         assert_eq!(
             seen,
             [
-                ("разбери wire.jsonl", r"C:\dev\simplePicker"),
-                ("Kimi: свой заголовок", r"C:\dev\shop-api"),
+                ("разбери wire.jsonl", &*local("C:/dev/simplePicker")),
+                ("Kimi: свой заголовок", &local("C:/dev/shop-api")),
             ]
         );
         assert_eq!(

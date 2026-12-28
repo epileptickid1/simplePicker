@@ -98,6 +98,16 @@ pub struct Details {
 /// A folder in a form that can be compared: Windows does not distinguish letter case and slashes
 /// in paths.
 pub fn comparable(folder: &Path) -> String {
-    let folder = folder.to_string_lossy().replace('/', "\\");
-    folder.trim_end_matches('\\').to_lowercase()
+    let folder = folder.to_string_lossy();
+    match cfg!(windows) {
+        true => folder
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase(),
+        false => match folder.trim_end_matches('/') {
+            // The one above all others, not the one that is unknown.
+            "" if !folder.is_empty() => "/".to_owned(),
+            folder => folder.to_owned(),
+        },
+    }
 }

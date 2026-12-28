@@ -248,7 +248,7 @@ mod tests {
     use std::slice;
 
     use super::*;
-    use crate::sources::TempDir;
+    use crate::sources::{TempDir, local};
 
     /// The time of the first message in the made-up database.
     const START: i64 = 1_798_000_000_000;
@@ -283,11 +283,15 @@ mod tests {
         assert_eq!(
             seen,
             [
-                ("ses_1", "Разбор opencode.db", r"C:\dev\simplePicker"),
+                (
+                    "ses_1",
+                    "Разбор opencode.db",
+                    &*local("C:/dev/simplePicker")
+                ),
                 (
                     "ses_2",
                     "New session - 2026-12-23T04:26:40.000Z",
-                    r"C:\dev\shop-api"
+                    &local("C:/dev/shop-api")
                 ),
             ]
         );

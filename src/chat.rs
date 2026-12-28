@@ -3,19 +3,18 @@
 
 use std::fs::{self, File};
 use std::io::{self, PipeReader, Write};
-use std::os::windows::io::{AsRawHandle, OwnedHandle, RawHandle};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use std::{iter, mem, thread};
 
-use crate::bell::{Bell, Record};
-use crate::console::Size;
 use crate::hold::{self, Message};
 use crate::launch;
 use crate::session::{Agent, Session, comparable};
-use crate::terminal::{self, DRAWN, Draft, Input, RESET};
+use crate::system::Handle;
+use crate::system::bell::Bell;
+use crate::terminal::{self, Draft, Input, Size};
 
 /// How much goes to an agent at once: its console reads 4 KB.
 const PIECE: usize = 4000;
@@ -46,7 +45,7 @@ pub struct Chat {
     pub folder: PathBuf,
     pub opened: SystemTime,
     pub is_only_here: bool,
-    /// The process of its console, see `console::host`.
+    /// Its console, see `console::host`.
     pub host: Option<u32>,
     pub visits: Visits,
     /// See `Draft`.
@@ -121,14 +120,16 @@ impl Chat {
         size: Size,
         tell: impl Fn(Event) + Send + 'static,
     ) -> io::Result<Self> {
-        let holder = hold::start(new.agent, new.id.as_deref(), &new.command, size)?;
-        let (orders, news) = holder
-            .stdin
-            .zip(holder.stdout)
-            .ok_or(io::ErrorKind::BrokenPipe)?;
-        let chat = Self::new(key, new, OwnedHandle::from(orders).into());
+        let mut holder = hold::start(new.agent, new.id.as_deref(), &new.command, size)?;
+        let pipes = holder.stdin.take().zip(holder.stdout.take());
+        let (orders, news) = pipes.ok_or(io::ErrorKind::BrokenPipe)?;
+        let chat = Self::new(key, new, Handle::from(orders).into());
         let screen = chat.screen.clone();
-        thread::spawn(move || listen(OwnedHandle::from(news).into(), &screen, tell));
+        thread::spawn(move || {
+            listen(Handle::from(news).into(), &screen, tell);
+            // On Linux it stays among the processes until somebody asks how it has ended.
+            let _ = holder.wait();
+        });
         Ok(chat)
     }
 
@@ -260,117 +261,20 @@ fn listen(mut news: PipeReader, screen: &Screen, tell: impl Fn(Event)) {
 }
 
 /// If this fails, the terminal is gone, and this program too.
-fn write(picture: &[u8]) {
+pub fn write(picture: &[u8]) {
     let mut screen = io::stdout().lock();
     let _ = screen.write_all(picture).and_then(|()| screen.flush());
-}
-
-/// The console while chats have it. Then it is as it was before.
-pub struct Stage {
-    modes: [(RawHandle, Option<u32>); 2],
-    title: Vec<u16>,
-}
-
-impl Stage {
-    pub fn new(bell: &Bell) -> Self {
-        // Everything comes as the terminal sends it, also its answers to the agent. A change of
-        // the size is reported too.
-        const WINDOW_INPUT: u32 = 0x8;
-        const EXTENDED_FLAGS: u32 = 0x80;
-        const VIRTUAL_TERMINAL_INPUT: u32 = 0x200;
-        // Escape sequences are understood, and a line feed does only what it says.
-        const OUTPUT: u32 = 0x1 | 0x2 | 0x4 | 0x8;
-        let screen = io::stdout().as_raw_handle();
-        let modes = [
-            (
-                bell.keys(),
-                WINDOW_INPUT | EXTENDED_FLAGS | VIRTUAL_TERMINAL_INPUT,
-            ),
-            (screen, OUTPUT),
-        ]
-        .map(|(console, new)| {
-            let mut old = 0;
-            // SAFETY: `old` is valid for writing, a wrong handle only gives an error.
-            let is_known = unsafe { GetConsoleMode(console, &mut old) } != 0;
-            set_mode(console, new);
-            (console, is_known.then_some(old))
-        });
-        let mut title = vec![0; 4096];
-        // SAFETY: there is as much room as it is told.
-        let len = unsafe { GetConsoleTitleW(title.as_mut_ptr(), title.len() as u32) };
-        // With a zero at the end.
-        title.truncate(len as usize + 1);
-        Self { modes, title }
-    }
-
-    /// Makes room for a new agent: otherwise the last one would stay visible until this one draws
-    /// something. In Windows the old text is not lost, it goes up, to where you can scroll.
-    pub fn clear(&self) {
-        write(format!("{RESET}\x1b[H\x1b[2J{DRAWN}").as_bytes());
-    }
-}
-
-impl Stage {
-    /// From now on keys are for the list, but the screen is still the one of the chat.
-    pub fn give_back_keys(&self) {
-        let (console, mode) = self.modes[0];
-        if let Some(mode) = mode {
-            set_mode(console, mode);
-        }
-    }
-}
-
-impl Drop for Stage {
-    fn drop(&mut self) {
-        write(RESET.as_bytes());
-        for (console, mode) in self.modes {
-            if let Some(mode) = mode {
-                set_mode(console, mode);
-            }
-        }
-        // SAFETY: there is a zero at the end.
-        unsafe { SetConsoleTitleW(self.title.as_ptr()) };
-    }
-}
-
-fn set_mode(console: RawHandle, mode: u32) {
-    // SAFETY: only numbers are passed, a wrong handle only gives an error.
-    unsafe { SetConsoleMode(console, mode) };
 }
 
 /// What the terminal has sent and nobody has taken yet.
 #[derive(Default)]
 pub struct Typed {
     text: String,
-    /// The first half of a letter that takes two places in UTF-16.
-    half: Option<u16>,
 }
 
 impl Typed {
-    pub fn add(&mut self, records: &[Record]) {
-        let mut letters: Vec<u16> = self.half.take().into_iter().collect();
-        for record in records {
-            let Record {
-                code,
-                place,
-                letter,
-                state,
-                ..
-            } = record;
-            match record.key() {
-                // This is a key itself and not something that the terminal has sent: it was pressed
-                // before the chat has got the console.
-                Some(is_down) if *code != 0 => {
-                    let is_down = u8::from(is_down);
-                    let key = format!("\x1b[{code};{place};{letter};{is_down};{state};1_");
-                    letters.extend(key.encode_utf16());
-                }
-                Some(true) => letters.push(*letter),
-                _ => {}
-            }
-        }
-        self.half = letters.pop_if(|last| (0xd800..0xdc00).contains(last));
-        self.text += &String::from_utf16_lossy(&letters);
+    pub fn add(&mut self, text: &str) {
+        self.text += text;
     }
 
     /// Takes everything except for the beginning of a sequence. With `is_all` that too.
@@ -399,59 +303,25 @@ pub fn parts(mut typed: &str) -> impl Iterator<Item = Input<'_>> {
     })
 }
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetConsoleMode(console: RawHandle, mode: *mut u32) -> i32;
-    fn SetConsoleMode(console: RawHandle, mode: u32) -> i32;
-    fn GetConsoleTitleW(title: *mut u16, len: u32) -> u32;
-    fn SetConsoleTitleW(title: *const u16) -> i32;
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use super::*;
 
-    /// What the terminal sends without a key.
-    fn sent(text: &str) -> Vec<Record> {
-        let letters = text.encode_utf16();
-        letters
-            .map(|letter| Record::of_key(0, 0, letter, 0, true))
-            .collect()
-    }
-
     #[test]
-    fn puts_together_what_the_terminal_has_sent() {
+    fn waits_for_the_end_of_a_sequence() {
         let mut typed = Typed::default();
-        typed.add(&sent("привіт 🎉\x1b[1;1R\x1b[49;2"));
+        typed.add("привіт 🎉\x1b[1;1R\x1b[49;2");
         assert_eq!(typed.take(false), "привіт 🎉\x1b[1;1R");
         assert!(!typed.is_empty());
-        typed.add(&sent(";49;1;2;1_"));
+        typed.add(";49;1;2;1_");
         assert_eq!(typed.take(false), "\x1b[49;2;49;1;2;1_");
         assert!(typed.is_empty());
         // Only the key Esc in an old terminal.
-        typed.add(&sent("\x1b"));
+        typed.add("\x1b");
         assert_eq!(typed.take(false), "");
         assert_eq!(typed.take(true), "\x1b");
-        // An emoji can be cut too.
-        let emoji = sent("🎉");
-        typed.add(&emoji[..1]);
-        assert_eq!(typed.take(false), "");
-        typed.add(&emoji[1..]);
-        assert_eq!(typed.take(false), "🎉");
-        // Keys that were pressed before the chat has got the console, and what is not a key.
-        let mut records = vec![
-            Record::of_key(13, 28, 13, 0, true),
-            Record::of_key(13, 28, 13, 0, false),
-            Record::default(),
-        ];
-        records.extend(sent("x"));
-        // The end of a letter that is typed as a number.
-        records.push(Record::of_key(0, 0, 0, 0, false));
-        typed.add(&records);
-        let keys = "\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_x";
-        assert_eq!(typed.take(false), keys);
     }
 
     #[test]
@@ -475,7 +345,7 @@ mod tests {
             is_only_here: true,
         };
         let (mut orders, pipe) = io::pipe().unwrap();
-        let mut chat = Chat::new(1, new, OwnedHandle::from(pipe).into());
+        let mut chat = Chat::new(1, new, Handle::from(pipe).into());
         let key = "\x1b[49;2;49;1;2;1_";
         let long = "літера".repeat(1000);
         let mut parts = vec![key; 500];

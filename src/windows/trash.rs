@@ -6,6 +6,9 @@ use std::path::{self, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{io, ptr, thread};
 
+/// What it is called.
+pub const NAME: &str = "Recycle Bin";
+
 /// Moves files and folders to the Recycle Bin, or nothing if the first one cannot be moved.
 /// What has no place there stays where it is. An error is a message for you.
 pub fn recycle(files: &[PathBuf]) -> Result<(), String> {

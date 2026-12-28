@@ -1,6 +1,6 @@
 [package]
 name = "simplepicker"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2024"
 
 # The command to type.
@@ -15,6 +15,10 @@ rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"
 serde_json = "1.0.157"
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 zstd = { version = "0.14.6", default-features = false, features = ["with-rust-allocator"] }
+
+# Already there because of the others.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.192"
 
 [dev-dependencies]
 memchr = "2.8.4"
