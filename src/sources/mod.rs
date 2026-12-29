@@ -409,7 +409,7 @@ pub fn script(dir: &TempDir, name: &str, lines: &str) -> PathBuf {
         dir.0.join(format!("{name}.cmd")),
         format!("@echo off\n{lines}\n").replace('\n', "\r\n"),
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let (file, text) = (dir.0.join(name), format!("#!/bin/sh\n{lines}\n"));
     crate::system::tests::put_program(&file, text.as_bytes());
     file

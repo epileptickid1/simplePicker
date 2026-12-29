@@ -5,20 +5,40 @@ use super::*;
 
 /// The largest text here: two steps of four blocks and some more.
 const LONGEST: usize = 300;
-const PAGE: usize = 4096;
+
+fn page_size() -> usize {
+    #[cfg(unix)]
+    {
+        // Apple Silicon uses 16 KiB pages rather than 4 KiB.
+        // SAFETY: sysconf only reads a system constant.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(size).expect("positive page size")
+    }
+    #[cfg(not(unix))]
+    {
+        4096
+    }
+}
 
 /// A page between two protected ones: a step outside of it crashes the tests.
-struct Page(*mut u8);
+struct Page {
+    ptr: *mut u8,
+    size: usize,
+}
 
 impl Page {
     fn new() -> Self {
+        let size = page_size();
         // SAFETY: only the new memory is changed. It is left to the end of the tests.
         unsafe {
-            let start = memory(3 * PAGE).cast::<u8>();
+            let start = memory(3 * size).cast::<u8>();
             for page in [0, 2] {
-                protect(start.add(page * PAGE).cast(), PAGE);
+                protect(start.add(page * size).cast(), size);
             }
-            Self(start.add(PAGE))
+            Self {
+                ptr: start.add(size),
+                size,
+            }
         }
     }
 
@@ -26,8 +46,8 @@ impl Page {
     fn each_side(&mut self, text: &[u8], mut check: impl FnMut(&mut [u8])) {
         // Capital letters around the text would show that something else was changed too.
         // SAFETY: the page is ours and may be written.
-        let page = unsafe { std::slice::from_raw_parts_mut(self.0, PAGE) };
-        for from in [0, PAGE - text.len()] {
+        let page = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size) };
+        for from in [0, self.size - text.len()] {
             let place = from..from + text.len();
             page.fill(b'Q');
             page[place.clone()].copy_from_slice(text);
@@ -62,7 +82,7 @@ unsafe extern "system" {
     fn VirtualProtect(at: *mut c_void, len: usize, access: u32, old: *mut u32) -> i32;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 unsafe fn memory(len: usize) -> *mut c_void {
     let access = libc::PROT_READ | libc::PROT_WRITE;
     let kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
@@ -72,7 +92,7 @@ unsafe fn memory(len: usize) -> *mut c_void {
     start
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 unsafe fn protect(page: *mut c_void, len: usize) {
     // SAFETY: the caller owns the page.
     assert_eq!(unsafe { libc::mprotect(page, len, libc::PROT_NONE) }, 0);

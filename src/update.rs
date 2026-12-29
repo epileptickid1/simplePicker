@@ -23,8 +23,18 @@ const RELEASES: &str = match option_env!("SPICK_RELEASES") {
 };
 /// The sums of all files of a release. The first line has its version: `# simplePicker 2.0.0`.
 const SUMS: &str = "SHA256SUMS";
-/// The file of this system.
-const FILE: &str = if cfg!(windows) { "spick.exe" } else { "spick" };
+/// The file of this system. Keep `spick` on Linux x86-64 for backward compatibility with v2.0.0.
+const FILE: &str = if cfg!(windows) {
+    "spick.exe"
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    "spick-linux-aarch64"
+} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    "spick-macos-aarch64"
+} else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+    "spick-macos-x86_64"
+} else {
+    "spick"
+};
 /// What this program says before its version.
 const NAME: &str = "simplePicker ";
 
@@ -474,13 +484,13 @@ mod tests {
     fn reads_the_list_of_a_release() {
         let sum = hex(sha256(b"abc"));
         let other = "0".repeat(64);
+        let wrong = if FILE == "spick" {
+            "spick.exe"
+        } else {
+            "spick"
+        };
         let list = |head: &str, sum: &str| {
-            let end = if cfg!(windows) {
-                ("", ".exe")
-            } else {
-                (".exe", "")
-            };
-            format!("{head}\n{other}  spick{}\n{sum} *spick{}\n", end.0, end.1).into_bytes()
+            format!("{head}\n{other}  {wrong}\n{sum} *{FILE}\n").into_bytes()
         };
         let read = read_sums(&list("# simplePicker 2.1.0", &sum));
         assert_eq!(read, Some((NEW, sha256(b"abc"))));

@@ -19,9 +19,23 @@ get() {
     fi || fail "cannot download $from/$1"
 }
 
+check_sum() {
+    if command -v sha256sum >/dev/null; then
+        (cd "$new" && grep " \*\{0,1\}$1$" SHA256SUMS | sha256sum -c - >/dev/null 2>&1)
+    else
+        (cd "$new" && grep " \*\{0,1\}$1$" SHA256SUMS | shasum -a 256 -c - >/dev/null 2>&1)
+    fi
+}
+
 # A function, so that nothing is done if only a part of this file has arrived.
 main() {
-    [ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || fail "simplePicker needs Linux on x86-64."
+    case "$(uname -s) $(uname -m)" in
+    "Linux x86_64") asset=spick ;;
+    "Linux aarch64"|"Linux arm64") asset=spick-linux-aarch64 ;;
+    "Darwin arm64") asset=spick-macos-aarch64 ;;
+    "Darwin x86_64") asset=spick-macos-x86_64 ;;
+    *) fail "simplePicker does not have a build for $(uname -s) $(uname -m)." ;;
+    esac
     there=$(command -v spick || true)
     [ -n "$there" ] || [ ! -e "$dir/spick" ] || there=$dir/spick
     if [ -n "$there" ]; then
@@ -35,12 +49,12 @@ main() {
     trap 'rm -rf "$new"' EXIT
     trap 'exit 1' HUP INT TERM
     get SHA256SUMS
-    get spick
-    (cd "$new" && grep ' \*\{0,1\}spick$' SHA256SUMS | sha256sum -c - >/dev/null 2>&1) ||
+    get "$asset"
+    check_sum "$asset" ||
         fail "The checksum is wrong, nothing was installed. Please try again."
-    chmod +x "$new/spick"
-    version=$("$new/spick" --version) || fail "simplePicker does not run here, nothing was installed."
-    mv "$new/spick" "$dir/spick"
+    chmod +x "$new/$asset"
+    version=$("$new/$asset" --version) || fail "simplePicker does not run here, nothing was installed."
+    mv "$new/$asset" "$dir/spick"
     echo "$version is installed: $dir/spick"
     case ":$PATH:" in
     *":$dir:"*) echo "Run it in any folder: spick" ;;

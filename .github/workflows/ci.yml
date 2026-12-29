@@ -21,10 +21,29 @@ jobs:
         include:
           - system: windows-latest
             target: x86_64-pc-windows-msvc
+            bin: spick.exe
             file: spick.exe
+            test: true
           - system: ubuntu-latest
             target: x86_64-unknown-linux-musl
+            bin: spick
             file: spick
+            test: true
+          - system: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            bin: spick
+            file: spick-linux-aarch64
+            test: true
+          - system: macos-latest
+            target: aarch64-apple-darwin
+            bin: spick
+            file: spick-macos-aarch64
+            test: true
+          - system: macos-latest
+            target: x86_64-apple-darwin
+            bin: spick
+            file: spick-macos-x86_64
+            test: false
     runs-on: ${{ matrix.system }}
     timeout-minutes: 30
     defaults:
@@ -32,6 +51,7 @@ jobs:
         shell: bash
     env:
       TARGET: ${{ matrix.target }}
+      BIN: ${{ matrix.bin }}
       FILE: ${{ matrix.file }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,13 +66,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --yes musl-tools
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked --target "$TARGET" -- -D warnings
-      - run: cargo test --release --locked --target "$TARGET"
+      - if: matrix.test
+        run: cargo test --release --locked --target "$TARGET"
       - run: cargo build --release --locked --target "$TARGET"
       - name: Smoke check binary
         run: |
           mkdir files
-          cp "target/$TARGET/release/$FILE" files/
-          "files/$FILE" --version
+          cp "target/$TARGET/release/$BIN" "files/$FILE"
+          if [ "${{ matrix.test }}" = "true" ]; then
+            "files/$FILE" --version
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.file }}
