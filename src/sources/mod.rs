@@ -703,7 +703,12 @@ pub struct TempDir(pub PathBuf);
 #[cfg(test)]
 impl TempDir {
     pub fn new(name: &str) -> Self {
-        let dir = env::temp_dir().join(format!("simplepicker-{name}-{}", std::process::id()));
+        // On macOS the usual one has a long path, and that of a socket may have only 104 bytes.
+        let all = match cfg!(target_os = "macos") {
+            true => PathBuf::from("/tmp"),
+            false => env::temp_dir(),
+        };
+        let dir = all.join(format!("simplepicker-{name}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }

@@ -70,7 +70,7 @@ jobs:
         run: |
           # The page of the run shows what has failed.
           cargo test --release --locked --target "$TARGET" 2>&1 | tee test.txt || {
-            grep -A3 -E 'panicked at|^error|FAILED' test.txt | head -40 | sed 's/^/::error::/'
+            echo "::error::$(grep -A4 -E 'panicked at|^error' test.txt | head -60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
             exit 1
           }
       - run: cargo build --release --locked --target "$TARGET"

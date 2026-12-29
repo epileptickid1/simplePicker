@@ -68,7 +68,7 @@ You have to be allowed to write into the folder of the program. A version that y
 
 The keys with `Alt` are found by their place on the keyboard, so they work in any layout. `` Alt+` `` is the key to the left of `1`.
 
-On Linux the terminal decides which keys reach simplePicker. Kitty and Alacritty send all of them. Konsole, GNOME Terminal and Ghostty keep `Alt` with digits for their own tabs as soon as there is more than one, you can change that in their settings. GNOME Terminal and `tmux` do not tell `Shift+Enter` from `Enter`, so there `Alt+Enter` starts a new chat, and they do not send `Ctrl` with digits.
+On Linux the desktop and the terminal decide which keys reach simplePicker. KDE itself uses `` Alt+` `` to switch between the windows of a program, so press `F12` there or take this shortcut away in its settings. Kitty and Alacritty send all of them. Konsole, GNOME Terminal and Ghostty keep `Alt` with digits for their own tabs as soon as there is more than one, you can change that in their settings. GNOME Terminal and `tmux` do not tell `Shift+Enter` from `Enter`, so there `Alt+Enter` starts a new chat, and they do not send `Ctrl` with digits.
 
 ## Open chats
 

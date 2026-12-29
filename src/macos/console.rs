@@ -275,13 +275,16 @@ mod tests {
         let args = ["--resume=1".into(), "$two \"&".into()];
         let agent = console.start(&program, &args).unwrap();
         let host = agent.host();
+        // Here a program does not end before somebody has read what it has drawn.
+        let reading = thread::spawn(move || {
+            let mut text = String::new();
+            picture.read_to_string(&mut text).map(|_| text)
+        });
         type_in(&input, "typed ї\r".as_bytes()).unwrap();
         let status = agent.wait(Some(Duration::from_secs(20))).unwrap();
         assert_eq!(agent.wait(None), Some(status));
         drop(console);
-        let mut text = String::new();
-        picture.read_to_string(&mut text).unwrap();
-        (text, status, host)
+        (reading.join().unwrap().unwrap(), status, host)
     }
 
     #[test]
