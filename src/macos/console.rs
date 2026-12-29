@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, ErrorKind, PipeReader, PipeWriter, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
@@ -121,7 +121,7 @@ impl Console {
         }
         Ok(Program {
             child: RefCell::new(child),
-            kq: wait_kq,
+            kq: RefCell::new(wait_kq),
             id,
         })
     }
@@ -184,15 +184,20 @@ pub fn type_in(mut input: &File, piece: &[u8]) -> io::Result<()> {
 
 pub struct Program {
     child: RefCell<Child>,
-    /// `None` if the process already exited before `EVFILT_PROC` registration.
-    kq: Option<OwnedFd>,
+    /// `None` if the process already exited before or during `EVFILT_PROC` waiting.
+    kq: RefCell<Option<OwnedFd>>,
     pub id: u32,
 }
 
 impl Program {
     pub fn wait(&self, limit: Option<Duration>) -> Option<ExitStatus> {
-        if let Some(kq) = &self.kq {
-            let _ = wait_exit(kq, limit);
+        let exited = self
+            .kq
+            .borrow()
+            .as_ref()
+            .is_some_and(|kq| wait_exit(kq, limit));
+        if exited {
+            self.kq.borrow_mut().take();
         }
         self.child.borrow_mut().try_wait().ok()?
     }

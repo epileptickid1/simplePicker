@@ -10,6 +10,7 @@ pub mod process;
 pub mod stage;
 pub mod trash;
 
+use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
@@ -19,7 +20,6 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-use std::{env, ptr};
 
 pub use std::os::fd::OwnedFd as Handle;
 
