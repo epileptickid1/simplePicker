@@ -1,9 +1,11 @@
 //! The kernels in plain Rust, one byte after another. Tests and measurements compare with them.
 
+#[allow(dead_code)]
 pub fn find_byte(hay: &[u8], needle: u8) -> Option<usize> {
     hay.iter().position(|&b| b == needle)
 }
 
+#[allow(dead_code)]
 pub fn find_substr(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len())
         .position(|w| w[0] == needle[0] && w == needle)
@@ -13,6 +15,7 @@ pub fn is_ascii(text: &[u8]) -> bool {
     text.is_ascii()
 }
 
+#[allow(dead_code)]
 pub fn lower_ascii(text: &mut [u8]) {
     text.make_ascii_lowercase();
 }

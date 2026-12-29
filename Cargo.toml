@@ -26,3 +26,10 @@ memchr = "2.8.4"
 [[bench]]
 name = "kernels"
 harness = false
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+# Keep default unwinding: `tui` isolates panics in background reader threads so the UI stays alive.

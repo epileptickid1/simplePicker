@@ -1808,8 +1808,15 @@ impl App {
     /// As much of a text as fits, with the first match in it.
     fn excerpt(&self, text: &str, width: usize, rows: usize, style: Style) -> Vec<Line<'static>> {
         let text = text.replace('\t', "    ");
-        let found = search::matches(&text, &self.words);
         let lines = wrap(&text, width);
+        if self.words.is_empty() {
+            return lines
+                .into_iter()
+                .take(rows)
+                .map(|line| Line::styled(text[line].to_owned(), style))
+                .collect();
+        }
+        let found = search::matches(&text, &self.words);
         let mut starts = lines.iter().cloned();
         let skip = match starts.position(|line| found[line].contains(&true)) {
             // The match is too far down: start a little above it.
@@ -1829,12 +1836,21 @@ impl App {
     /// if only it has the words that are not in the title or the project.
     fn prompt<'a>(&self, item: &'a Item) -> Option<(&'a str, bool)> {
         let prompts = item.prompts.as_ref()?;
+        if self.words.is_empty() {
+            return prompts.last().map(|prompt| (prompt.as_str(), true));
+        }
         let title = search::fold(&format!("{}\n{}", item.session.title, item.project));
         let mut words = self.words.clone();
         words.retain(|word| !search::has(&title, word));
+        if words.is_empty() {
+            return prompts.last().map(|prompt| (prompt.as_str(), true));
+        }
         let score = |prompt: &str| {
-            let is_in = |word: &&Vec<u8>| search::has(&search::fold(prompt), word);
-            words.iter().filter(is_in).count()
+            let folded = search::fold(prompt);
+            words
+                .iter()
+                .filter(|word| search::has(&folded, word))
+                .count()
         };
         let prompts = prompts.iter().enumerate();
         let last = prompts.len();
@@ -1844,6 +1860,9 @@ impl App {
     }
 
     fn marked(&self, text: &str, style: Style) -> Vec<Span<'static>> {
+        if self.words.is_empty() {
+            return vec![Span::styled(text.to_owned(), style)];
+        }
         let found = search::matches(text, &self.words);
         highlight(text, &found, style, self.theme.found)
     }

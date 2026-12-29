@@ -100,9 +100,13 @@ fn find_byte_sees_every_position() {
     for len in 0..=LONGEST {
         page.each_side(&vec![b'x'; len], |hay| {
             assert_eq!(find_byte(hay, b'\n'), None);
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(sse2::find_byte(hay, b'\n'), None);
             for at in 0..len {
                 hay[at] = b'\n';
                 assert_eq!(find_byte(hay, b'\n'), Some(at), "{len}");
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(sse2::find_byte(hay, b'\n'), Some(at), "sse2 {len}");
                 hay[at] = b'x';
             }
         });
@@ -142,9 +146,13 @@ fn find_substr_sees_every_position() {
         for len in 0..=120 {
             page.each_side(&vec![b'-'; len], |hay| {
                 assert_eq!(find_substr(hay, needle), None);
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(sse2::find_substr(hay, needle), None);
                 for at in 0..(len + 1).saturating_sub(needle.len()) {
                     hay[at..at + needle.len()].copy_from_slice(needle);
                     assert_eq!(find_substr(hay, needle), Some(at), "{len}");
+                    #[cfg(target_arch = "x86_64")]
+                    assert_eq!(sse2::find_substr(hay, needle), Some(at), "sse2 {len}");
                     hay[at..at + needle.len()].fill(b'-');
                 }
             });
@@ -169,14 +177,19 @@ fn searches_give_the_same_as_plain_rust() {
             let len = 1 + random.below(8);
             let needle = random.text(len, bytes);
             page.each_side(&hay, |hay| {
-                let found = find_substr(hay, &needle);
+                let expected = plain::find_substr(hay, &needle);
+                assert_eq!(find_substr(hay, &needle), expected, "{needle:?} in {hay:?}");
+                #[cfg(target_arch = "x86_64")]
                 assert_eq!(
-                    found,
-                    plain::find_substr(hay, &needle),
-                    "{needle:?} in {hay:?}"
+                    sse2::find_substr(hay, &needle),
+                    expected,
+                    "sse2 {needle:?} in {hay:?}"
                 );
                 let byte = needle[0];
-                assert_eq!(find_byte(hay, byte), plain::find_byte(hay, byte));
+                let expected_byte = plain::find_byte(hay, byte);
+                assert_eq!(find_byte(hay, byte), expected_byte);
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(sse2::find_byte(hay, byte), expected_byte);
                 assert_eq!(is_ascii(hay), plain::is_ascii(hay));
             });
         }
@@ -207,6 +220,11 @@ fn letters_change_as_in_plain_rust() {
         plain::lower_ascii(&mut latin);
         page.each_side(&text, |text| {
             lower_ascii(text);
+            assert_eq!(text, latin);
+        });
+        #[cfg(target_arch = "x86_64")]
+        page.each_side(&text, |text| {
+            sse2::lower_ascii(text);
             assert_eq!(text, latin);
         });
         let mut all = text.clone();

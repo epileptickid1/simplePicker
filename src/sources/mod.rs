@@ -123,7 +123,12 @@ pub fn files(session: &Session, roots: &Roots) -> Result<Vec<PathBuf>, String> {
 
 /// Does the same work for many items in all threads of the processor. The results come in any order.
 pub fn at_once<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = thread::available_parallelism().map_or(1, NonZero::get);
+    let threads = thread::available_parallelism()
+        .map_or(1, NonZero::get)
+        .min(items.len());
+    if threads <= 1 {
+        return items.iter().map(work).collect();
+    }
     let next = AtomicUsize::new(0);
     let worker = || {
         let mut results = Vec::new();
@@ -133,13 +138,12 @@ pub fn at_once<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> 
         results
     };
     thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads.min(items.len()))
-            .map(|_| scope.spawn(worker))
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().expect("a reading thread"))
-            .collect()
+        let workers: Vec<_> = (1..threads).map(|_| scope.spawn(worker)).collect();
+        let mut results = worker();
+        for worker in workers {
+            results.extend(worker.join().expect("a reading thread"));
+        }
+        results
     })
 }
 

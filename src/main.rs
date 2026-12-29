@@ -57,9 +57,6 @@ fn run() -> Result<(), String> {
     if args.next_if(|first| first == hold::ARGUMENT).is_some() {
         return hold::run(args);
     }
-    if !kernels::supported() {
-        return Err("this processor has no AVX2".to_owned());
-    }
     let args: Vec<_> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
     let answer = match &*args.iter().map(String::as_str).collect::<Vec<_>>() {
         [] => return pick(),

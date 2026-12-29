@@ -104,7 +104,7 @@ fn session(
     rollouts: &HashMap<String, Rollout>,
     names: &HashMap<String, String>,
 ) -> Option<Session> {
-    let meta = meta(&rollout.path)?;
+    let (meta, mut opened) = meta_and_lines(&rollout.path)?;
     if hidden(&meta) {
         return None;
     }
@@ -113,8 +113,11 @@ fn session(
     let title = match names.get(id) {
         Some(name) => name.clone(),
         // No name and no messages: opened and closed again.
+        // Reuse the already-open stream (and zstd decoder) when there is no revert chain.
+        None if logs.len() == 1 => super::title(&first_prompt_in(&mut opened, logs[0].until)?)?,
         None => super::title(&first_prompt(&logs)?)?,
     };
+    drop(opened);
 
     // The end of a packed log is out of quick reach, `load` corrects both values.
     let mut place = Place {
@@ -137,10 +140,16 @@ fn session(
     })
 }
 
+/// The first record of a log describes the session, returning the open stream for further reading.
+fn meta_and_lines(path: &Path) -> Option<(Value, Lines)> {
+    let mut lines = Lines::open(path).ok()?;
+    let mut row = super::parse(lines.next_line()?)?;
+    (row["type"] == "session_meta").then(|| (row["payload"].take(), lines))
+}
+
 /// The first record of a log describes the session.
 fn meta(path: &Path) -> Option<Value> {
-    let mut row = super::parse(Lines::open(path).ok()?.next_line()?)?;
-    (row["type"] == "session_meta").then(|| row["payload"].take())
+    meta_and_lines(path).map(|(meta, _)| meta)
 }
 
 /// Subagents, reviews, side chats, `codex exec` and copies attached to other sessions.
@@ -176,10 +185,14 @@ fn history(rollout: &Rollout, meta: &Value, rollouts: &HashMap<String, Rollout>)
     logs
 }
 
+fn first_prompt_in(lines: &mut Lines, until: Option<u64>) -> Option<String> {
+    (0..HEAD_LINES).find_map(|_| prompt(lines.next_line()?, until))
+}
+
 fn first_prompt(logs: &[Log]) -> Option<String> {
     logs.iter().find_map(|log| {
         let mut lines = Lines::open(&log.path).ok()?;
-        (0..HEAD_LINES).find_map(|_| prompt(lines.next_line()?, log.until))
+        first_prompt_in(&mut lines, log.until)
     })
 }
 

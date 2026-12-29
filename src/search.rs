@@ -65,6 +65,9 @@ fn same_key(c: char, from: &str, to: &str) -> char {
 
 /// Tells for every byte of a text whether it belongs to a match.
 pub fn matches(text: &str, words: &[Vec<u8>]) -> Vec<bool> {
+    if words.is_empty() {
+        return vec![false; text.len()];
+    }
     let folded = fold(text);
     let mut found = vec![false; folded.len()];
     for word in words {

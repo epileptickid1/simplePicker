@@ -99,10 +99,11 @@ impl Console {
             .stdin(inside.try_clone()?)
             .stdout(inside.try_clone()?)
             .stderr(inside);
-        // SAFETY: the function only makes two calls that are allowed there. The standard input is
-        // the console already.
+        // SAFETY: the function only makes calls that are allowed there. The standard input is
+        // the console already. Reset SIGHUP in case simplePicker was started with it ignored.
         unsafe {
             command.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
                 check(libc::setsid())?;
                 check(libc::ioctl(0, libc::TIOCSCTTY, 0)).map(drop)
             });

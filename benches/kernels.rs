@@ -21,16 +21,26 @@ type FindByte = fn(&[u8], u8) -> Option<usize>;
 type FindSubstr = fn(&[u8], &[u8]) -> Option<usize>;
 
 fn main() {
-    assert!(kernels::supported(), "this processor has no AVX2");
     let (log, mut english, mut russian) = (log(), text(ENGLISH), text(RUSSIAN));
-    println!("{:<36}{:>9}{:>9}{:>9}", "GB/s", "plain", "asm!", "memchr");
+    println!(
+        "{:<36}{:>9}{:>9}{:>9}{:>9}",
+        "GB/s", "plain", "sse2", "avx2", "memchr"
+    );
 
-    let find: [FindByte; 3] = [plain::find_byte, kernels::find_byte, |hay, needle| {
-        memchr(needle, hay)
-    }];
+    let find: [FindByte; 4] = [
+        plain::find_byte,
+        kernels::sse2::find_byte,
+        kernels::find_byte,
+        |hay, needle| memchr(needle, hay),
+    ];
     row("find_byte: lines of a log", find, |find| lines(&log, find));
 
-    let find: [FindSubstr; 3] = [plain::find_substr, kernels::find_substr, memmem::find];
+    let find: [FindSubstr; 4] = [
+        plain::find_substr,
+        kernels::sse2::find_substr,
+        kernels::find_substr,
+        memmem::find,
+    ];
     let mark = br#""UserMessage""#;
     row("find_substr: a mark in a log", find, |find| {
         find(&log, mark)
@@ -42,7 +52,11 @@ fn main() {
 
     let is_ascii: [fn(&[u8]) -> bool; 2] = [plain::is_ascii, kernels::is_ascii];
     row("is_ascii", is_ascii, |is_ascii| is_ascii(&english));
-    let lower: [fn(&mut [u8]); 2] = [plain::lower_ascii, kernels::lower_ascii];
+    let lower: [fn(&mut [u8]); 3] = [
+        plain::lower_ascii,
+        kernels::sse2::lower_ascii,
+        kernels::lower_ascii,
+    ];
     row("lower_ascii", lower, |lower| lower(&mut english));
     let lower: [fn(&mut [u8]); 2] = [plain::lower_cyrillic, kernels::lower_cyrillic];
     row("lower_cyrillic", lower, |lower| lower(&mut russian));

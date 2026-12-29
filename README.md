@@ -14,7 +14,7 @@ A terminal picker for the sessions of Claude Code, Codex, agy, Kimi Code, GitHub
 
 ## Install
 
-Needs Windows 10 or 11 or any Linux, a x86-64 processor with AVX2 and the agents themselves in `PATH`. It is one file, and that file needs nothing else.
+Needs Windows 10 or 11 or any Linux, a x86-64 processor (uses AVX2 when available, with an SSE2 fallback for older CPUs) and the agents themselves in `PATH`. It is one file, and that file needs nothing else.
 
 Windows, in PowerShell:
 
