@@ -6,12 +6,17 @@
 
 pub mod agy;
 pub mod claude;
+pub mod cline;
 pub mod codex;
 pub mod copilot;
+pub mod cursor;
+pub mod goose;
 pub mod kimi;
 pub mod memory;
 pub mod opencode;
+pub mod qwen;
 
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
@@ -47,6 +52,12 @@ pub struct Roots {
     pub copilot: PathBuf,
     /// It is a database, not a folder.
     pub opencode: PathBuf,
+    pub cursor: PathBuf,
+    pub qwen: PathBuf,
+    /// It is a database, not a folder.
+    pub cline: PathBuf,
+    /// It is a database, not a folder.
+    pub goose: PathBuf,
 }
 
 impl Roots {
@@ -60,6 +71,38 @@ impl Roots {
         let opencode = root("XDG_DATA_HOME", ".local/share").join("opencode");
         // It may be a whole path too.
         let database = env::var_os("OPENCODE_DB").filter(|name| !name.is_empty());
+        let qwen = match env::var_os("QWEN_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => root("QWEN_HOME", ".qwen"),
+        };
+        let cline = match env::var_os("CLINE_DB_DATA_DIR").filter(|d| !d.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => match env::var_os("CLINE_DATA_DIR").filter(|d| !d.is_empty()) {
+                Some(dir) => PathBuf::from(dir).join("db"),
+                None => root("CLINE_DIR", ".cline").join("data").join("db"),
+            },
+        }
+        .join("sessions.db");
+        let goose = match env::var_os("GOOSE_PATH_ROOT")
+            .map(PathBuf::from)
+            .filter(|d| d.is_absolute())
+        {
+            Some(dir) => dir.join("data"),
+            None if cfg!(windows) => env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .filter(|d| d.is_absolute())
+                .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+                .join("Block")
+                .join("goose")
+                .join("data"),
+            None => env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .filter(|d| d.is_absolute())
+                .unwrap_or_else(|| home.join(".local/share"))
+                .join("goose"),
+        }
+        .join("sessions")
+        .join("sessions.db");
         Some(Self {
             claude: root("CLAUDE_CONFIG_DIR", ".claude"),
             codex: root("CODEX_HOME", ".codex"),
@@ -67,6 +110,10 @@ impl Roots {
             kimi: root("KIMI_CODE_HOME", ".kimi-code"),
             copilot: root("COPILOT_HOME", ".copilot"),
             opencode: opencode.join(database.unwrap_or_else(|| "opencode.db".into())),
+            cursor: home.join(".cursor"),
+            qwen,
+            cline,
+            goose,
         })
     }
 }
@@ -80,6 +127,10 @@ pub fn load(session: &Session) -> Details {
         Agent::Kimi => kimi::load(session),
         Agent::Copilot => copilot::load(session),
         Agent::OpenCode => opencode::load(session),
+        Agent::Cursor => cursor::load(session),
+        Agent::Qwen => qwen::load(session),
+        Agent::Cline => cline::load(session),
+        Agent::Goose => goose::load(session),
     }
 }
 
@@ -112,6 +163,20 @@ pub fn files(session: &Session, roots: &Roots) -> Result<Vec<PathBuf>, String> {
                 To delete it there: opencode session delete {}",
                 session.id
             ));
+        }
+        Agent::Cursor => cursor::files(&roots.cursor, session),
+        Agent::Qwen => session.logs.iter().map(|log| log.path.clone()).collect(),
+        Agent::Cline => {
+            return Err(
+                "Cline keeps all sessions in one database, so there are no files to delete."
+                    .to_owned(),
+            );
+        }
+        Agent::Goose => {
+            return Err(
+                "Goose keeps all sessions in one database, so there are no files to delete."
+                    .to_owned(),
+            );
         }
     };
     files.retain(|file| file.exists());
@@ -342,6 +407,71 @@ fn title(text: &str) -> Option<String> {
     (!line.is_empty()).then(|| line.to_owned())
 }
 
+/// Lists column names of a SQLite table.
+fn table_columns(db: &Connection, table: &str) -> Option<HashSet<String>> {
+    let mut stmt = db.prepare(&format!("PRAGMA table_info({table})")).ok()?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1)).ok()?;
+    rows.collect::<rusqlite::Result<_>>().ok()
+}
+
+/// Parses ISO-8601 timestamps (`Z`, `+HH:MM`/`-HH:MM`, or SQLite `YYYY-MM-DD HH:MM:SS` UTC).
+fn parse_iso_time(text: &str) -> Option<SystemTime> {
+    let text = text.trim();
+    let number = |from: usize, to: usize| text.get(from..to)?.parse::<u64>().ok();
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let sep = text.as_bytes().get(10).copied()?;
+    if !matches!(sep, b'T' | b't' | b' ') {
+        return None;
+    }
+    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    if year < 1970
+        || !(1..=12).contains(&month)
+        || day == 0
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let mut rest = text.get(19..)?;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        rest = &after_dot[digits..];
+    }
+    let offset_secs: i64 = if rest.is_empty() || matches!(rest, "Z" | "z") {
+        0
+    } else {
+        let sign = match rest.as_bytes().first()? {
+            b'+' => 1_i64,
+            b'-' => -1_i64,
+            _ => return None,
+        };
+        let tz = &rest[1..];
+        let (oh, om) = if let Some((h, m)) = tz.split_once(':') {
+            (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
+        } else if tz.len() == 4 {
+            (tz[..2].parse::<i64>().ok()?, tz[2..].parse::<i64>().ok()?)
+        } else if tz.len() == 2 {
+            (tz.parse::<i64>().ok()?, 0)
+        } else {
+            return None;
+        };
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        sign * (oh * 3600 + om * 60)
+    };
+    let (y, m) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1 - 719_468;
+    let seconds = ((days * 24 + hour) * 60 + minute) * 60 + second;
+    let utc = (seconds as i64).checked_sub(offset_secs)?;
+    (utc >= 0).then(|| UNIX_EPOCH + Duration::from_secs(utc as u64))
+}
+
 /// `2026-12-24T13:38:05.123Z`, to the second. The agents write only UTC.
 fn time(text: &str) -> Option<SystemTime> {
     let number = |from: usize, to: usize| text.get(from..to)?.parse::<u64>().ok();
@@ -381,6 +511,10 @@ pub fn roots(home: &Path) -> Roots {
         kimi: home.join(".kimi-code"),
         copilot: home.join(".copilot"),
         opencode: home.join(".local/share/opencode/opencode.db"),
+        cursor: home.join(".cursor"),
+        qwen: home.join(".qwen"),
+        cline: home.join(".cline/data/db/sessions.db"),
+        goose: home.join(".local/share/goose/sessions/sessions.db"),
     }
 }
 

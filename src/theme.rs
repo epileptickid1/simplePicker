@@ -356,7 +356,7 @@ pub static THEMES: [Theme; 15] = [
 
 impl Theme {
     pub fn agent(&self, agent: Agent) -> Color {
-        self.agents[agent as usize]
+        self.agents[agent as usize % self.agents.len()]
     }
 
     pub fn status(&self, status: Status) -> Color {

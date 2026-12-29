@@ -91,9 +91,9 @@ impl Visits {
             let about = fs::metadata(&log.path).ok()?;
             about.created().ok()
         });
-        // OpenCode has one file for all sessions.
+        // Single-database agents share one file across all sessions.
         let started = match session.agent {
-            Agent::OpenCode => session.updated,
+            Agent::OpenCode | Agent::Cline | Agent::Goose => session.updated,
             _ => created.unwrap_or(session.updated),
         };
         let is_in = |(start, end): &&(SystemTime, Option<SystemTime>)| {

@@ -30,9 +30,21 @@ pub fn new_chat(program: &Path, folder: &Path) -> Command {
     }
 }
 
+/// The command that starts a new chat for `agent` in `folder`.
+pub fn new_chat_for(agent: Agent, program: &Path, folder: &Path) -> Command {
+    let args = match agent {
+        Agent::Goose => vec!["session".into()],
+        _ => Vec::new(),
+    };
+    Command {
+        args,
+        ..new_chat(program, folder)
+    }
+}
+
 /// The file of an agent, if it is installed.
 pub fn program(agent: Agent) -> Option<PathBuf> {
-    system::find(agent.name(), &search_path())
+    system::find(agent.program(), &search_path())
 }
 
 fn search_path() -> OsString {
@@ -54,15 +66,23 @@ fn command_in(session: &Session, path: &OsStr) -> Result<Command, String> {
     if !session.cwd.is_dir() {
         return Err(format!("folder not found: {}", session.cwd.display()));
     }
-    let program = system::find(agent, path).ok_or_else(|| format!("{agent} not found in PATH"))?;
+    let program = system::find(session.agent.program(), path)
+        .ok_or_else(|| format!("{agent} not found in PATH"))?;
 
     let args = match session.agent {
-        Agent::Claude => vec!["--resume".into(), id.into()],
+        Agent::Claude | Agent::Cursor | Agent::Qwen => vec!["--resume".into(), id.into()],
         Agent::Codex => vec!["resume".into(), id.into()],
         Agent::Agy => vec!["--conversation".into(), id.into()],
         Agent::Kimi | Agent::OpenCode => vec!["--session".into(), id.into()],
         // The value is optional, so it has to be in the same argument.
         Agent::Copilot => vec![format!("--resume={id}").into()],
+        Agent::Cline => vec!["--id".into(), id.into()],
+        Agent::Goose => vec![
+            "session".into(),
+            "--resume".into(),
+            "--session-id".into(),
+            id.into(),
+        ],
     };
     Ok(Command {
         args,
@@ -95,15 +115,29 @@ mod tests {
     fn resumes_each_agent_in_the_session_folder() {
         let dir = TempDir::new("launch");
         let kimi = format!("session_{ID}");
-        for (agent, id, args) in [
-            (Agent::Claude, ID, format!("--resume {ID}")),
-            (Agent::Codex, ID, format!("resume {ID}")),
-            (Agent::Agy, ID, format!("--conversation {ID}")),
-            (Agent::Kimi, &kimi, format!("--session {kimi}")),
-            (Agent::Copilot, ID, format!("--resume={ID}")),
-            (Agent::OpenCode, "ses_1aB", "--session ses_1aB".to_owned()),
+        for (agent, id, args, new_args) in [
+            (Agent::Claude, ID, format!("--resume {ID}"), ""),
+            (Agent::Codex, ID, format!("resume {ID}"), ""),
+            (Agent::Agy, ID, format!("--conversation {ID}"), ""),
+            (Agent::Kimi, &kimi, format!("--session {kimi}"), ""),
+            (Agent::Copilot, ID, format!("--resume={ID}"), ""),
+            (
+                Agent::OpenCode,
+                "ses_1aB",
+                "--session ses_1aB".to_owned(),
+                "",
+            ),
+            (Agent::Cursor, ID, format!("--resume {ID}"), ""),
+            (Agent::Qwen, ID, format!("--resume {ID}"), ""),
+            (Agent::Cline, "1797_abc", "--id 1797_abc".to_owned(), ""),
+            (
+                Agent::Goose,
+                "20261218_1",
+                "session --resume --session-id 20261218_1".to_owned(),
+                "session",
+            ),
         ] {
-            let program = script(&dir, agent.name(), "");
+            let program = script(&dir, agent.program(), "");
             let session = session(agent, id, dir.0.clone());
             let expected = Command {
                 program: program.clone(),
@@ -112,7 +146,12 @@ mod tests {
             };
             let command = command_in(&session, dir.0.as_os_str());
             assert_eq!(command, Ok(expected));
-            assert!(new_chat(&program, &dir.0).args.is_empty());
+            let expected_new: Vec<OsString> = if new_args.is_empty() {
+                Vec::new()
+            } else {
+                new_args.split(' ').map(OsString::from).collect()
+            };
+            assert_eq!(new_chat_for(agent, &program, &dir.0).args, expected_new);
         }
     }
 

@@ -165,7 +165,7 @@ impl Order {
     fn new(mut args: impl Iterator<Item = OsString>) -> Option<Self> {
         let mut text = || args.next()?.into_string().ok();
         let agent = text()?;
-        let agent = status::AGENTS.into_iter().find(|a| a.name() == agent)?;
+        let agent = Agent::ALL.into_iter().find(|a| a.name() == agent)?;
         let id = text()?;
         let size = (text()?.parse().ok()?, text()?.parse().ok()?);
         let host = args.next()?;

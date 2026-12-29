@@ -11,9 +11,27 @@ pub enum Agent {
     Kimi,
     Copilot,
     OpenCode,
+    Cursor,
+    Qwen,
+    Cline,
+    Goose,
 }
 
 impl Agent {
+    pub const ALL: [Self; 10] = [
+        Agent::Claude,
+        Agent::Codex,
+        Agent::Agy,
+        Agent::Kimi,
+        Agent::Copilot,
+        Agent::OpenCode,
+        Agent::Cursor,
+        Agent::Qwen,
+        Agent::Cline,
+        Agent::Goose,
+    ];
+
+    /// Short display name (at most 8 chars so list column alignment holds).
     pub fn name(self) -> &'static str {
         match self {
             Agent::Claude => "claude",
@@ -22,6 +40,18 @@ impl Agent {
             Agent::Kimi => "kimi",
             Agent::Copilot => "copilot",
             Agent::OpenCode => "opencode",
+            Agent::Cursor => "cursor",
+            Agent::Qwen => "qwen",
+            Agent::Cline => "cline",
+            Agent::Goose => "goose",
+        }
+    }
+
+    /// Executable name searched in `PATH`.
+    pub fn program(self) -> &'static str {
+        match self {
+            Agent::Cursor => "cursor-agent",
+            _ => self.name(),
         }
     }
 }

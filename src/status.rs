@@ -185,6 +185,7 @@ fn answer(agent: Agent, roots: &Roots, claude: Option<&Claude>) -> Report {
         Agent::Kimi => return kimi(&roots.kimi, runs_kimi()),
         // It tells only about the sessions it is busy with.
         Agent::OpenCode => return Report::partial(opencode(&roots.opencode, "opencode")),
+        _ => return Report::default(),
     };
     let mut report = Report {
         answered: open.is_some(),

@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use super::{Roots, agy, at_once, claude, codex, copilot, kimi, opencode};
+use super::{
+    Roots, agy, at_once, claude, cline, codex, copilot, cursor, goose, kimi, opencode, qwen,
+};
 use crate::session::Session;
 
 /// A log that has changed within this time may be in use now, so it is checked every time.
@@ -46,6 +48,10 @@ pub struct Memory {
     kimi: Known,
     copilot: Known,
     opencode: Vec<Found>,
+    cursor: Known,
+    qwen: Known,
+    cline: Vec<Found>,
+    goose: Vec<Found>,
 }
 
 impl Memory {
@@ -59,6 +65,10 @@ impl Memory {
             found.extend(kimi::list(&roots.kimi, &mut self.kimi, all));
             found.extend(copilot::list(&roots.copilot, &mut self.copilot, all));
             found.extend(opencode::list(&roots.opencode, &mut self.opencode));
+            found.extend(cursor::list(&roots.cursor, &mut self.cursor, all));
+            found.extend(qwen::list(&roots.qwen, &mut self.qwen, all));
+            found.extend(cline::list(&roots.cline, &mut self.cline));
+            found.extend(goose::list(&roots.goose, &mut self.goose));
             found.extend(claude.join().expect("claude source"));
             found.extend(codex.join().expect("codex source"));
             found

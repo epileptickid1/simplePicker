@@ -46,7 +46,7 @@ const TABS: [(&str, Option<Status>); 5] = [
     ("Ready", Some(Status::Ready)),
     ("Inactive", Some(Status::Inactive)),
 ];
-const AGENTS: [Option<Agent>; 7] = [
+const AGENTS: [Option<Agent>; Agent::ALL.len() + 1] = [
     None,
     Some(Agent::Claude),
     Some(Agent::Codex),
@@ -54,6 +54,10 @@ const AGENTS: [Option<Agent>; 7] = [
     Some(Agent::Kimi),
     Some(Agent::Copilot),
     Some(Agent::OpenCode),
+    Some(Agent::Cursor),
+    Some(Agent::Qwen),
+    Some(Agent::Cline),
+    Some(Agent::Goose),
 ];
 const PAGE: usize = 10;
 /// Narrower windows have no preview.
@@ -1091,7 +1095,11 @@ impl App {
     }
 
     /// Whether the agent has been asked in this round which sessions are open.
+    /// Agents without live status support answer immediately so `Enter` never waits.
     fn heard(&self, agent: Agent) -> bool {
+        if !status::AGENTS.contains(&agent) {
+            return true;
+        }
         let last = self.reports.get(&agent);
         last.is_some_and(|(round, _)| *round == self.round)
     }
@@ -1496,7 +1504,7 @@ impl App {
         let new = New {
             agent: *agent,
             id: None,
-            command: launch::new_chat(program, &folder),
+            command: launch::new_chat_for(*agent, program, &folder),
             is_only_here: true,
         };
         self.new_chat = None;
