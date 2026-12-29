@@ -846,12 +846,26 @@ impl App {
                     if agent == Agent::Codex && report.answered {
                         self.leave_out_closed(&mut report);
                     }
+                    let same_report = self
+                        .reports
+                        .get(&agent)
+                        .map_or(!report.answered && report.open.is_empty(), |(_, old)| {
+                            *old == report
+                        });
                     let new = (round, report);
                     if self.reports.get(&agent) == Some(&new) {
                         continue;
                     }
                     self.reports.insert(agent, new);
-                    self.recognize(agent);
+                    let recognized = self.recognize(agent);
+                    let waiting =
+                        self.checking && self.asked.as_ref().is_some_and(|(_, (a, _))| *a == agent);
+                    let visible = !same_report
+                        && (self.items.iter().any(|item| item.session.agent == agent)
+                            || self.chats.iter().any(|chat| chat.agent == agent));
+                    if !visible && !recognized && !waiting {
+                        continue;
+                    }
                 }
                 News::List(items) => {
                     // The first session of all may be the one of a new chat.
@@ -978,19 +992,25 @@ impl App {
     }
 
     /// Finds out which sessions the chats have if the agent tells what process has them open.
-    fn recognize(&mut self, agent: Agent) {
+    /// Returns whether any chat was updated.
+    fn recognize(&mut self, agent: Agent) -> bool {
         let is_open = self.chats.iter().any(|chat| chat.agent == agent);
         let Some((_, report)) = self.reports.get(&agent).filter(|_| is_open) else {
-            return;
+            return false;
         };
+        let mut changed = false;
         for (id, open) in &report.open {
             let host = open.process.and_then(console::host);
             let mut chats = self.chats.iter_mut().filter(|chat| chat.agent == agent);
-            if let Some(chat) = chats.find(|chat| host.is_some() && chat.host == host) {
+            if let Some(chat) = chats.find(|chat| host.is_some() && chat.host == host)
+                && (chat.id != *id || chat.is_new)
+            {
                 chat.id.clone_from(id);
                 chat.is_new = false;
+                changed = true;
             }
         }
+        changed
     }
 
     /// Other agents do not tell it. But a session that has just appeared may have been started in
@@ -2821,6 +2841,34 @@ mod tests {
         assert_eq!(circles(&mut app), "  ○ ");
         assert_eq!(app.counts, [4, 0, 0, 0, 1]);
         assert!(screen(&mut app, 100, 28).contains("│ claude "));
+    }
+
+    #[test]
+    fn ignores_empty_and_unchanged_status_reports_without_redraw() {
+        let mut app = app(vec![item(Agent::Claude, GONE, 1, "one", &[])]);
+        // Empty unanswered report for an agent with no sessions records heard() without redraw.
+        let empty = News::Statuses(app.round, Agent::Kimi, Report::default());
+        assert!(!hear(&mut app, empty));
+        assert!(app.heard(Agent::Kimi));
+
+        // Same report on a new round updates heard() without redraw when nothing is waiting.
+        app.round += 1;
+        assert!(!app.heard(Agent::Claude));
+        assert!(!tell(&mut app, Agent::Claude, &[]));
+        assert!(app.heard(Agent::Claude));
+
+        // Same report on a new round triggers redraw while checking a pending question for it.
+        app.round += 1;
+        press(&mut app, KeyCode::Enter);
+        assert!(app.checking);
+        assert!(tell(&mut app, Agent::Claude, &[]));
+
+        // Changing a report for an agent with visible sessions triggers redraw.
+        assert!(tell(
+            &mut app,
+            Agent::Claude,
+            &[("one-1", Some(Status::Working))]
+        ));
     }
 
     #[test]
