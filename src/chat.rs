@@ -93,7 +93,12 @@ impl Visits {
         });
         // Single-database agents share one file across all sessions.
         let started = match session.agent {
-            Agent::OpenCode | Agent::Cline | Agent::Goose => session.updated,
+            Agent::OpenCode
+            | Agent::Cline
+            | Agent::Goose
+            | Agent::Kilo
+            | Agent::Crush
+            | Agent::Hermes => session.updated,
             _ => created.unwrap_or(session.updated),
         };
         let is_in = |(start, end): &&(SystemTime, Option<SystemTime>)| {

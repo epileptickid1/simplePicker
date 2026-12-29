@@ -15,10 +15,19 @@ pub enum Agent {
     Qwen,
     Cline,
     Goose,
+    Kilo,
+    Crush,
+    Kiro,
+    Pi,
+    Omp,
+    Grok,
+    Droid,
+    Vibe,
+    Hermes,
 }
 
 impl Agent {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 19] = [
         Agent::Claude,
         Agent::Codex,
         Agent::Agy,
@@ -29,6 +38,15 @@ impl Agent {
         Agent::Qwen,
         Agent::Cline,
         Agent::Goose,
+        Agent::Kilo,
+        Agent::Crush,
+        Agent::Kiro,
+        Agent::Pi,
+        Agent::Omp,
+        Agent::Grok,
+        Agent::Droid,
+        Agent::Vibe,
+        Agent::Hermes,
     ];
 
     /// Short display name (at most 8 chars so list column alignment holds).
@@ -44,6 +62,15 @@ impl Agent {
             Agent::Qwen => "qwen",
             Agent::Cline => "cline",
             Agent::Goose => "goose",
+            Agent::Kilo => "kilo",
+            Agent::Crush => "crush",
+            Agent::Kiro => "kiro",
+            Agent::Pi => "pi",
+            Agent::Omp => "omp",
+            Agent::Grok => "grok",
+            Agent::Droid => "droid",
+            Agent::Vibe => "vibe",
+            Agent::Hermes => "hermes",
         }
     }
 
@@ -51,6 +78,7 @@ impl Agent {
     pub fn program(self) -> &'static str {
         match self {
             Agent::Cursor => "cursor-agent",
+            Agent::Kiro => "kiro-cli",
             _ => self.name(),
         }
     }

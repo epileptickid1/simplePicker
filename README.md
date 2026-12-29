@@ -1,20 +1,20 @@
 # simplePicker
 
-A terminal picker for the sessions of Claude Code, Codex, agy, Kimi Code, GitHub Copilot CLI and OpenCode: find a chat in any project, see what it is doing, press `Enter` to go on with it. Go back to the list or to another chat at any time, the agent goes on working.
+A terminal picker for the sessions of Claude Code, Codex, agy, Kimi Code, GitHub Copilot CLI, OpenCode, Cursor CLI, Qwen Code, Cline, Goose, Kilo Code, Crush, Kiro CLI, pi, Oh My Pi, Grok Build, Factory Droid, Mistral Vibe and Hermes: find a chat in any project, see what it is doing, press `Enter` to go on with it. Go back to the list or to another chat at any time, the agent goes on working.
 
 - Searches titles, projects and your own messages, even if you typed in the wrong keyboard layout.
-- Shows which sessions are working, ready or waiting for you. OpenCode and older versions of Kimi Code tell it only while they are busy.
+- Shows live statuses for Claude Code, Codex, agy, Kimi Code, GitHub Copilot CLI and OpenCode (OpenCode and older versions of Kimi Code tell it only while they are busy). The other agents are listed and resumed without live status circles so `Enter` opens them at once.
 - Keeps the list up to date by itself while chats go on in other windows.
 - Keeps any number of chats open at once and switches between them with one key.
 - Starts a new chat with any installed agent in any folder.
-- Deletes chats you no longer need: their files go to the Recycle Bin, on Linux to the Trash. A chat that is open is not deleted, and neither are those of OpenCode, which keeps all of them in one database.
-- Has fifteen color themes, five of them with a quiet picture behind the list.
+- Deletes chats you no longer need: their files go to the Recycle Bin, or to the Trash on Linux and macOS. A chat that is open is not deleted, and neither are those kept in a single shared database (OpenCode, Cline, Goose, Kilo, Crush, Kiro v2, Hermes).
+- Has fifteen TrueColor themes, five of them with a quiet picture behind the list. Falls back cleanly to basic colors on `TERM=linux` and monochrome on `NO_COLOR=1` or `TERM=dumb`.
 - [Updates itself](#updates).
 - Never changes the settings of the agents, and their data only when you delete a chat.
 
 ## Install
 
-Needs Windows 10 or 11 or any Linux, a x86-64 processor (uses AVX2 when available, with an SSE2 fallback for older CPUs) and the agents themselves in `PATH`. It is one file, and that file needs nothing else.
+Needs Windows 10 or 11 (x86-64), Linux (x86-64 or ARM64; uses AVX2 when available, with an SSE2 fallback on older x86-64 CPUs), or macOS (Apple Silicon or Intel), and the agents themselves in `PATH`. It is one file, and that file needs nothing else.
 
 Windows, in PowerShell:
 
@@ -82,7 +82,7 @@ Each open chat needs about 8 MB on top of the memory of its agent, on Linux 4 MB
 
 ## Files
 
-`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `KIMI_CODE_HOME`, `COPILOT_HOME`, `XDG_DATA_HOME` and `OPENCODE_DB` are respected. simplePicker itself keeps a few files. Your settings are in `%APPDATA%\simplePicker`, on Linux in `~/.config/simplePicker`:
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `KIMI_CODE_HOME`, `COPILOT_HOME`, `XDG_DATA_HOME`, `OPENCODE_DB`, `QWEN_RUNTIME_DIR`, `QWEN_HOME`, `CLINE_DB_DATA_DIR`, `CLINE_DATA_DIR`, `CLINE_DIR`, `GOOSE_PATH_ROOT`, `KILO_DB`, `CRUSH_GLOBAL_DATA`, `KIRO_HOME`, `PI_CODING_AGENT_SESSION_DIR`, `PI_CODING_AGENT_DIR`, `GROK_HOME`, `FACTORY_HOME_OVERRIDE`, `VIBE_SESSION_LOGGING__SAVE_DIR`, `VIBE_HOME`, `HERMES_HOME`, `NO_COLOR` and `COLORTERM` are respected. simplePicker itself keeps a few files. Your settings are in `%APPDATA%\simplePicker`, on Linux and macOS in `~/.config/simplePicker`:
 
 - `theme`, the name of the theme;
 - `update`, only if you have turned off the automatic updates.

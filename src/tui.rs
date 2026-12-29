@@ -58,6 +58,15 @@ const AGENTS: [Option<Agent>; Agent::ALL.len() + 1] = [
     Some(Agent::Qwen),
     Some(Agent::Cline),
     Some(Agent::Goose),
+    Some(Agent::Kilo),
+    Some(Agent::Crush),
+    Some(Agent::Kiro),
+    Some(Agent::Pi),
+    Some(Agent::Omp),
+    Some(Agent::Grok),
+    Some(Agent::Droid),
+    Some(Agent::Vibe),
+    Some(Agent::Hermes),
 ];
 const PAGE: usize = 10;
 /// Narrower windows have no preview.

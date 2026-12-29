@@ -9,12 +9,19 @@ pub mod claude;
 pub mod cline;
 pub mod codex;
 pub mod copilot;
+pub mod crush;
 pub mod cursor;
+pub mod droid;
 pub mod goose;
+pub mod grok;
+pub mod hermes;
 pub mod kimi;
+pub mod kiro;
 pub mod memory;
 pub mod opencode;
+pub mod pi;
 pub mod qwen;
+pub mod vibe;
 
 use std::collections::HashSet;
 use std::env;
@@ -58,6 +65,19 @@ pub struct Roots {
     pub cline: PathBuf,
     /// It is a database, not a folder.
     pub goose: PathBuf,
+    /// It is a database, not a folder (empty if `:memory:`).
+    pub kilo: PathBuf,
+    /// It is `projects.json`, not a folder.
+    pub crush: PathBuf,
+    pub kiro_data: PathBuf,
+    pub kiro_sessions: PathBuf,
+    pub pi: PathBuf,
+    pub omp: PathBuf,
+    pub grok: PathBuf,
+    pub droid: PathBuf,
+    pub vibe: PathBuf,
+    /// It is a database, not a folder.
+    pub hermes: PathBuf,
 }
 
 impl Roots {
@@ -103,6 +123,56 @@ impl Roots {
         }
         .join("sessions")
         .join("sessions.db");
+        let kilo_dir = root("XDG_DATA_HOME", ".local/share").join("kilo");
+        let kilo = match env::var_os("KILO_DB").filter(|v| !v.is_empty()) {
+            Some(v) if v == ":memory:" => PathBuf::new(),
+            Some(v) => kilo_dir.join(v),
+            None => kilo_dir.join("kilo.db"),
+        };
+        let crush = match env::var_os("CRUSH_GLOBAL_DATA").filter(|v| !v.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None if cfg!(windows) => env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .filter(|v| !v.as_os_str().is_empty())
+                .unwrap_or_else(|| home.join("AppData/Local"))
+                .join("crush"),
+            None => root("XDG_DATA_HOME", ".local/share").join("crush"),
+        }
+        .join("projects.json");
+        let kiro_data = if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/kiro-cli")
+        } else if cfg!(windows) {
+            env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .filter(|v| !v.as_os_str().is_empty())
+                .unwrap_or_else(|| home.join("AppData/Local"))
+                .join("kiro-cli")
+        } else {
+            root("XDG_DATA_HOME", ".local/share").join("kiro-cli")
+        };
+        let kiro_sessions = root("KIRO_HOME", ".kiro").join("sessions/cli");
+        let pi = match env::var_os("PI_CODING_AGENT_SESSION_DIR").filter(|v| !v.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => root("PI_CODING_AGENT_DIR", ".pi/agent").join("sessions"),
+        };
+        let droid = root("FACTORY_HOME_OVERRIDE", "")
+            .join(".factory")
+            .join("sessions");
+        let vibe_home = root("VIBE_HOME", ".vibe");
+        let vibe = match env::var_os("VIBE_SESSION_LOGGING__SAVE_DIR").filter(|v| !v.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => vibe_save_dir(&vibe_home),
+        };
+        let hermes = match env::var_os("HERMES_HOME").filter(|v| !v.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None if cfg!(windows) => env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .filter(|v| !v.as_os_str().is_empty())
+                .unwrap_or_else(|| home.join("AppData/Local"))
+                .join("hermes"),
+            None => home.join(".hermes"),
+        }
+        .join("state.db");
         Some(Self {
             claude: root("CLAUDE_CONFIG_DIR", ".claude"),
             codex: root("CODEX_HOME", ".codex"),
@@ -114,8 +184,42 @@ impl Roots {
             qwen,
             cline,
             goose,
+            kilo,
+            crush,
+            kiro_data,
+            kiro_sessions,
+            pi,
+            omp: home.join(".omp/agent/sessions"),
+            grok: root("GROK_HOME", ".grok"),
+            droid,
+            vibe,
+            hermes,
         })
     }
+}
+
+/// Reads `[session_logging] save_dir` from Vibe's `config.toml` without a TOML dependency.
+fn vibe_save_dir(vibe_home: &Path) -> PathBuf {
+    let default = vibe_home.join("logs/session");
+    let Ok(text) = fs::read_to_string(vibe_home.join("config.toml")) else {
+        return default;
+    };
+    let mut in_section = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_section = trimmed == "[session_logging]";
+        } else if in_section
+            && let Some((key, val)) = trimmed.split_once('=')
+            && key.trim() == "save_dir"
+        {
+            let val = val.trim().trim_matches(['"', '\'']);
+            if !val.is_empty() {
+                return PathBuf::from(val);
+            }
+        }
+    }
+    default
 }
 
 /// The slow part: your messages and whatever the quick list could not see.
@@ -126,11 +230,18 @@ pub fn load(session: &Session) -> Details {
         Agent::Agy => agy::load(session),
         Agent::Kimi => kimi::load(session),
         Agent::Copilot => copilot::load(session),
-        Agent::OpenCode => opencode::load(session),
+        Agent::OpenCode | Agent::Kilo => opencode::load(session),
         Agent::Cursor => cursor::load(session),
         Agent::Qwen => qwen::load(session),
         Agent::Cline => cline::load(session),
         Agent::Goose => goose::load(session),
+        Agent::Crush => crush::load(session),
+        Agent::Kiro => kiro::load(session),
+        Agent::Pi | Agent::Omp => pi::load(session),
+        Agent::Grok => grok::load(session),
+        Agent::Droid => droid::load(session),
+        Agent::Vibe => vibe::load(session),
+        Agent::Hermes => hermes::load(session),
     }
 }
 
@@ -175,6 +286,32 @@ pub fn files(session: &Session, roots: &Roots) -> Result<Vec<PathBuf>, String> {
         Agent::Goose => {
             return Err(
                 "Goose keeps all sessions in one database, so there are no files to delete."
+                    .to_owned(),
+            );
+        }
+        Agent::Kilo => {
+            return Err(
+                "Kilo keeps all sessions in one database, so there are no files to delete."
+                    .to_owned(),
+            );
+        }
+        Agent::Crush => {
+            return Err(
+                "Crush keeps all sessions in a project database, so there are no files to delete."
+                    .to_owned(),
+            );
+        }
+        Agent::Kiro => kiro::files(session)?,
+        Agent::Pi | Agent::Omp => session.logs.iter().map(|log| log.path.clone()).collect(),
+        Agent::Grok | Agent::Vibe => session
+            .logs
+            .iter()
+            .filter_map(|log| log.path.parent().map(Path::to_owned))
+            .collect(),
+        Agent::Droid => droid::files(session),
+        Agent::Hermes => {
+            return Err(
+                "Hermes keeps all sessions in one database, so there are no files to delete."
                     .to_owned(),
             );
         }
@@ -515,6 +652,16 @@ pub fn roots(home: &Path) -> Roots {
         qwen: home.join(".qwen"),
         cline: home.join(".cline/data/db/sessions.db"),
         goose: home.join(".local/share/goose/sessions/sessions.db"),
+        kilo: home.join(".local/share/kilo/kilo.db"),
+        crush: home.join(".local/share/crush/projects.json"),
+        kiro_data: home.join(".local/share/kiro-cli"),
+        kiro_sessions: home.join(".kiro/sessions/cli"),
+        pi: home.join(".pi/agent/sessions"),
+        omp: home.join(".omp/agent/sessions"),
+        grok: home.join(".grok"),
+        droid: home.join(".factory/sessions"),
+        vibe: home.join(".vibe/logs/session"),
+        hermes: home.join(".hermes/state.db"),
     }
 }
 

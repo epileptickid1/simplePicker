@@ -7,9 +7,10 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use super::{
-    Roots, agy, at_once, claude, cline, codex, copilot, cursor, goose, kimi, opencode, qwen,
+    Roots, agy, at_once, claude, cline, codex, copilot, crush, cursor, droid, goose, grok, hermes,
+    kimi, kiro, opencode, pi, qwen, vibe,
 };
-use crate::session::Session;
+use crate::session::{Agent, Session};
 
 /// A log that has changed within this time may be in use now, so it is checked every time.
 const IN_USE: Duration = Duration::from_secs(60 * 60);
@@ -52,6 +53,15 @@ pub struct Memory {
     qwen: Known,
     cline: Vec<Found>,
     goose: Vec<Found>,
+    kilo: Vec<Found>,
+    crush: Vec<Found>,
+    kiro: Known,
+    pi: Known,
+    omp: Known,
+    grok: Known,
+    droid: Known,
+    vibe: Known,
+    hermes: Vec<Found>,
 }
 
 impl Memory {
@@ -69,6 +79,26 @@ impl Memory {
             found.extend(qwen::list(&roots.qwen, &mut self.qwen, all));
             found.extend(cline::list(&roots.cline, &mut self.cline));
             found.extend(goose::list(&roots.goose, &mut self.goose));
+            found.extend(opencode::list_for(&roots.kilo, &mut self.kilo, Agent::Kilo));
+            found.extend(crush::list(&roots.crush, &mut self.crush));
+            found.extend(kiro::list(
+                &roots.kiro_data,
+                &roots.kiro_sessions,
+                &mut self.kiro,
+                all,
+            ));
+            found.extend(pi::list(&roots.pi, &mut self.pi, all, Agent::Pi, None));
+            found.extend(pi::list(
+                &roots.omp,
+                &mut self.omp,
+                all,
+                Agent::Omp,
+                Some(2),
+            ));
+            found.extend(grok::list(&roots.grok, &mut self.grok, all));
+            found.extend(droid::list(&roots.droid, &mut self.droid, all));
+            found.extend(vibe::list(&roots.vibe, &mut self.vibe, all));
+            found.extend(hermes::list(&roots.hermes, &mut self.hermes));
             found.extend(claude.join().expect("claude source"));
             found.extend(codex.join().expect("codex source"));
             found

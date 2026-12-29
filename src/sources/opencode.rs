@@ -16,32 +16,66 @@ const NO_TITLE: &str = "New session - ";
 /// All sessions, `known` are those from the last time. They stay if the database cannot be read
 /// at this moment.
 pub fn list(file: &Path, known: &mut Vec<Found>) -> Vec<Found> {
-    if !file.exists() {
+    list_for(file, known, Agent::OpenCode)
+}
+
+pub fn list_for(file: &Path, known: &mut Vec<Found>, agent: Agent) -> Vec<Found> {
+    if file.as_os_str().is_empty() || !file.exists() {
         known.clear();
-    } else if let Some(found) = super::database(file).and_then(|db| sessions(&db, file).ok()) {
+        return Vec::new();
+    }
+    if let Some(found) = super::database(file).and_then(|db| sessions(&db, file, agent).ok()) {
         *known = found;
     }
     known.clone()
 }
 
-fn sessions(db: &Connection, file: &Path) -> Result<Vec<Found>> {
-    // Subagents have a parent.
-    let mut sessions = db.prepare(
-        "SELECT id, title, directory, time_updated, permission,
-            (SELECT max(time_created) FROM message WHERE session_id = session.id)
-        FROM session WHERE parent_id IS NULL AND time_archived IS NULL",
-    )?;
+fn sessions(db: &Connection, file: &Path, agent: Agent) -> Result<Vec<Found>> {
+    let columns = super::table_columns(db, "session").unwrap_or_default();
+    let has_meta = agent == Agent::Kilo && columns.contains("metadata");
+    let has_perm = columns.contains("permission");
+    let has_arch = columns.contains("time_archived");
+    let updated_col = if columns.contains("time_updated") {
+        "time_updated"
+    } else {
+        "time_created"
+    };
+    let perm_col = if has_perm { "permission" } else { "NULL" };
+    let meta_col = if has_meta { "metadata" } else { "NULL" };
+    let arch_filter = if has_arch {
+        " AND time_archived IS NULL"
+    } else {
+        ""
+    };
+    let parent_filter = if columns.contains("parent_id") {
+        "parent_id IS NULL"
+    } else {
+        "1"
+    };
+    let sql = format!(
+        "SELECT id, title, directory, {updated_col}, {perm_col},
+            (SELECT max(time_created) FROM message WHERE session_id = session.id), {meta_col}
+        FROM session WHERE {parent_filter}{arch_filter}"
+    );
+    let mut sessions = db.prepare(&sql)?;
     let sessions = sessions.query_map([], |row| {
         let (id, title): (String, String) = (row.get(0)?, row.get(1)?);
         let folder: String = row.get(2)?;
         let updated = time(row.get(3)?);
         let rules: Option<String> = row.get(4)?;
         let last_message: Option<i64> = row.get(5)?;
-        let Some(last_message) = last_message.filter(|_| !is_headless(rules.as_deref())) else {
+        let meta: Option<String> = row.get(6)?;
+        let is_migrated = meta
+            .as_deref()
+            .and_then(|m| super::parse(m.as_bytes()))
+            .is_some_and(|m| m["migrate"].is_object());
+        let Some(last_message) =
+            last_message.filter(|_| !is_migrated && !is_headless(rules.as_deref()))
+        else {
             return Ok(None);
         };
         let session = Session {
-            agent: Agent::OpenCode,
+            agent,
             title: super::title(&title).unwrap_or_else(|| id.clone()),
             id,
             // The folder is written with slashes, the components are joined as Windows does it.
@@ -470,5 +504,36 @@ mod tests {
             load(&sessions[0]).prompts,
             ["посмотри @src/main.rs\nи тесты"]
         );
+    }
+
+    #[test]
+    fn kilo_skips_migrated_sessions_and_leaves_no_trace() {
+        let dir = TempDir::new("kilo-src");
+        let file = dir.0.join("kilo.db");
+        let db = Connection::open(&file).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE session (
+                id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
+                time_created INTEGER, time_updated INTEGER, time_archived INTEGER,
+                permission TEXT, metadata TEXT
+             );
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+             CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, data TEXT);
+             INSERT INTO session VALUES
+                ('k1', NULL, '/work/k', 'Kilo Chat', 1798000000000, 1798000010000, NULL, NULL, NULL),
+                ('k2', NULL, '/work/k', 'Imported', 1798000000000, 1798000010000, NULL, NULL, '{\"migrate\":{\"from\":\"claude\"}}');
+             INSERT INTO message VALUES ('m1', 'k1', 1798000005000, '{\"role\":\"user\"}');
+             INSERT INTO message VALUES ('m2', 'k2', 1798000005000, '{\"role\":\"user\"}');",
+        )
+        .unwrap();
+        drop(db);
+        let before: Vec<_> = super::super::entries(&dir.0).collect();
+        let found = list_for(&file, &mut Vec::new(), Agent::Kilo);
+        let after: Vec<_> = super::super::entries(&dir.0).collect();
+        assert_eq!(after, before);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].session.agent, Agent::Kilo);
+        assert_eq!(found[0].session.id, "k1");
     }
 }
