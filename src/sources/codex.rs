@@ -2,11 +2,13 @@
 //!
 //! What to show and how to name it follows the list in `codex resume`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::LazyLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rusqlite::Connection;
 use serde_json::Value;
 
 use super::memory::{Found, Known};
@@ -19,13 +21,27 @@ struct Rollout {
     path: PathBuf,
     started: String,
     thread: String,
+    id: String,
+}
+
+/// Metadata from Codex's `state_<N>.sqlite` `threads` table.
+struct SqliteThread {
+    hidden: bool,
+    cwd: Option<String>,
+    name: Option<String>,
+    title: Option<String>,
+    first_user_message: Option<String>,
+    git_branch: Option<String>,
+    updated: Option<SystemTime>,
 }
 
 pub fn list(root: &Path, known: &mut Known, all: bool) -> Vec<Found> {
     let mut rollouts = HashMap::new();
     find_rollouts(&root.join("sessions"), &mut rollouts);
     let index = root.join("session_index.jsonl");
+    let state_db = find_state_db(root);
     let names = LazyLock::new(|| names(&index));
+    let sqlite_threads = LazyLock::new(|| state_db.as_deref().and_then(read_sqlite_threads));
 
     // After a revert a session goes on in a new file, so the newest file is the current one.
     let mut current: HashMap<&str, &Rollout> = HashMap::new();
@@ -36,8 +52,28 @@ pub fn list(root: &Path, known: &mut Known, all: bool) -> Vec<Found> {
         }
     }
     let current: Vec<_> = current.into_values().collect();
-    let common = [index.clone()];
-    let read = |rollout: &&Rollout| session(rollout, &rollouts, &names);
+    let mut common = vec![index.clone()];
+    if let Some(db) = &state_db {
+        let mut wal = db.as_os_str().to_owned();
+        wal.push("-wal");
+        common.push(db.clone());
+        common.push(PathBuf::from(wal));
+    }
+    let read = |rollout: &&Rollout| {
+        if rollout.id == rollout.thread
+            && let Some(entry) = sqlite_threads
+                .as_ref()
+                .and_then(|map| map.get(&rollout.thread))
+        {
+            if entry.hidden {
+                return None;
+            }
+            if let Some(session) = session_from_sqlite(rollout, entry, &names) {
+                return Some(session);
+            }
+        }
+        session(rollout, &rollouts, &names)
+    };
     known.sessions(
         &current,
         |rollout| slice::from_ref(&rollout.path),
@@ -45,6 +81,145 @@ pub fn list(root: &Path, known: &mut Known, all: bool) -> Vec<Found> {
         all,
         read,
     )
+}
+
+/// Finds the highest-numbered `state_<N>.sqlite` file in `root`.
+fn find_state_db(root: &Path) -> Option<PathBuf> {
+    let parse_index = |path: &Path| -> Option<u64> {
+        super::file_name(path)
+            .strip_prefix("state_")?
+            .strip_suffix(".sqlite")?
+            .parse()
+            .ok()
+    };
+    super::entries(root)
+        .filter_map(|path| Some((parse_index(&path)?, path)))
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, path)| path)
+}
+
+fn read_sqlite_threads(db_path: &Path) -> Option<HashMap<String, SqliteThread>> {
+    let db = super::database(db_path)?;
+    read_sqlite_threads_from(&db)
+}
+
+fn read_sqlite_threads_from(db: &Connection) -> Option<HashMap<String, SqliteThread>> {
+    let columns = table_columns(db, "threads")?;
+    if !columns.contains("id") || !columns.contains("cwd") {
+        return None;
+    }
+    let col = |name: &'static str| {
+        if columns.contains(name) { name } else { "NULL" }
+    };
+    let query = format!(
+        "SELECT id, cwd, {name}, {title}, {first}, {branch}, {updated_at}, {updated_at_ms}, \
+                {archived}, {source}, {thread_source}, {agent_role}, {attached} \
+         FROM threads",
+        name = col("name"),
+        title = col("title"),
+        first = col("first_user_message"),
+        branch = col("git_branch"),
+        updated_at = col("updated_at"),
+        updated_at_ms = col("updated_at_ms"),
+        archived = col("archived"),
+        source = col("source"),
+        thread_source = col("thread_source"),
+        agent_role = col("agent_role"),
+        attached = col("attached_thread_parent_id"),
+    );
+    let mut stmt = db.prepare(&query).ok()?;
+    let rows = stmt
+        .query_map([], |row| {
+            let id: String = row.get(0)?;
+            let cwd: Option<String> = row.get(1)?;
+            let name: Option<String> = row.get(2)?;
+            let title: Option<String> = row.get(3)?;
+            let first_user_message: Option<String> = row.get(4)?;
+            let git_branch: Option<String> = row.get(5)?;
+            let updated_at: Option<i64> = row.get(6)?;
+            let updated_at_ms: Option<i64> = row.get(7)?;
+            let archived: Option<i64> = row.get(8)?;
+            let source: Option<String> = row.get(9)?;
+            let thread_source: Option<String> = row.get(10)?;
+            let agent_role: Option<String> = row.get(11)?;
+            let attached: Option<String> = row.get(12)?;
+            let hidden = archived.unwrap_or(0) != 0
+                || thread_source.as_deref().is_some_and(|s| s != "user")
+                || agent_role.as_deref().is_some_and(|s| !s.is_empty())
+                || attached.as_deref().is_some_and(|s| !s.is_empty())
+                || matches!(source.as_deref(), Some("exec" | "mcp"))
+                || source
+                    .as_deref()
+                    .is_some_and(|s| s.contains("\"subagent\"") || s.contains("\"internal\""));
+            let updated = updated_at_ms
+                .filter(|&ms| ms > 0)
+                .map(|ms| UNIX_EPOCH + Duration::from_millis(ms as u64))
+                .or_else(|| {
+                    updated_at
+                        .filter(|&s| s > 0)
+                        .map(|s| UNIX_EPOCH + Duration::from_secs(s as u64))
+                });
+            Ok((
+                id,
+                SqliteThread {
+                    hidden,
+                    cwd,
+                    name,
+                    title,
+                    first_user_message,
+                    git_branch: git_branch.filter(|b| !b.is_empty()),
+                    updated,
+                },
+            ))
+        })
+        .ok()?;
+    rows.collect::<rusqlite::Result<_>>().ok()
+}
+
+fn table_columns(db: &Connection, table: &str) -> Option<HashSet<String>> {
+    let mut stmt = db.prepare(&format!("PRAGMA table_info({table})")).ok()?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1)).ok()?;
+    rows.collect::<rusqlite::Result<_>>().ok()
+}
+
+fn session_from_sqlite(
+    rollout: &Rollout,
+    entry: &SqliteThread,
+    names: &HashMap<String, String>,
+) -> Option<Session> {
+    let cwd = entry.cwd.as_deref().filter(|cwd| !cwd.is_empty())?;
+    let title = names
+        .get(&rollout.thread)
+        .cloned()
+        .or_else(|| entry.name.as_deref().and_then(super::title))
+        .or_else(|| {
+            entry
+                .title
+                .as_deref()
+                .and_then(typed)
+                .and_then(|s| super::title(&s))
+        })
+        .or_else(|| {
+            entry
+                .first_user_message
+                .as_deref()
+                .and_then(typed)
+                .and_then(|s| super::title(&s))
+        })?;
+    Some(Session {
+        agent: Agent::Codex,
+        id: rollout.thread.clone(),
+        title,
+        cwd: folder(cwd),
+        branch: entry.git_branch.clone(),
+        updated: entry
+            .updated
+            .unwrap_or_else(|| super::modified(&rollout.path)),
+        logs: vec![Log {
+            path: rollout.path.clone(),
+            until: None,
+        }],
+    })
 }
 
 /// Collects log files by rollout ID.
@@ -77,6 +252,7 @@ fn rollout(path: &Path) -> Option<(String, Rollout)> {
             path: path.to_owned(),
             started: started.to_owned(),
             thread: thread.to_owned(),
+            id: id.to_owned(),
         };
         (id.to_owned(), rollout)
     })
@@ -562,5 +738,273 @@ mod tests {
             load(&sessions[1]).prompts,
             ["разбери заметки\nпо темам", "[Image]", "и ещё"]
         );
+    }
+
+    const TEST_THREADS_SCHEMA: &str = "CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        cwd TEXT NOT NULL,
+        name TEXT,
+        title TEXT,
+        first_user_message TEXT,
+        git_branch TEXT,
+        updated_at INTEGER,
+        updated_at_ms INTEGER,
+        archived INTEGER DEFAULT 0,
+        source TEXT,
+        thread_source TEXT,
+        agent_role TEXT,
+        attached_thread_parent_id TEXT
+    )";
+
+    #[test]
+    fn lists_from_sqlite_without_opening_packed_logs_and_leaves_no_trace() {
+        let dir = TempDir::new("codex-sqlite");
+        let sessions_dir = dir.0.join("sessions/2026/12/20");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let id = |n: u32| format!("01a30000-0000-7000-8000-00000000000{n}");
+        // Corrupt `.zst` payloads prove the SQLite fast-path never opens or decompresses logs.
+        for n in 1..=9 {
+            let name = format!("rollout-2026-12-20T09-00-0{n}-{}.jsonl.zst", id(n));
+            fs::write(sessions_dir.join(name), b"not valid zstd").unwrap();
+        }
+        // `state_10.sqlite` must win over `state_9.sqlite` (numeric sort, not lexicographic).
+        let db9 = Connection::open(dir.0.join("state_9.sqlite")).unwrap();
+        db9.execute_batch(TEST_THREADS_SCHEMA).unwrap();
+        db9.execute(
+            "INSERT INTO threads (id, cwd, title, updated_at, source, thread_source)
+             VALUES (?1, '/stale', 'stale db', 100, 'cli', 'user')",
+            [id(1)],
+        )
+        .unwrap();
+        drop(db9);
+
+        let db_path = dir.0.join("state_10.sqlite");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        db.execute_batch(TEST_THREADS_SCHEMA).unwrap();
+        let rows = [
+            (
+                "1",
+                r"\\?\C:\dev\proj",
+                Some("named"),
+                Some("title"),
+                Some("first"),
+                Some("main"),
+                Some(100_i64),
+                Some(1_797_000_000_123_i64),
+                0_i64,
+                Some("cli"),
+                Some("user"),
+                None::<&str>,
+                None::<&str>,
+            ),
+            (
+                "2",
+                "/work/two",
+                None,
+                Some("# Files\n\n## My request:\nfrom title"),
+                Some("first"),
+                None,
+                Some(1_797_000_005),
+                None,
+                0,
+                Some("vscode"),
+                Some("user"),
+                None,
+                None,
+            ),
+            (
+                "3",
+                "/work/three",
+                None,
+                None,
+                Some("from first"),
+                None,
+                Some(1_797_000_010),
+                None,
+                0,
+                Some("cli"),
+                None,
+                None,
+                None,
+            ),
+            (
+                "4",
+                "/work/four",
+                None,
+                Some("hidden arch"),
+                None,
+                None,
+                Some(1),
+                None,
+                1,
+                Some("cli"),
+                Some("user"),
+                None,
+                None,
+            ),
+            (
+                "5",
+                "/work/five",
+                None,
+                Some("hidden sub"),
+                None,
+                None,
+                Some(1),
+                None,
+                0,
+                Some(r#"{"subagent":{"other":"x"}}"#),
+                Some("subagent"),
+                None,
+                None,
+            ),
+            (
+                "6",
+                "/work/six",
+                None,
+                Some("hidden guard"),
+                None,
+                None,
+                Some(1),
+                None,
+                0,
+                Some("cli"),
+                Some("guardian_review"),
+                None,
+                None,
+            ),
+            (
+                "7",
+                "/work/seven",
+                None,
+                Some("hidden exec"),
+                None,
+                None,
+                Some(1),
+                None,
+                0,
+                Some("exec"),
+                Some("user"),
+                None,
+                None,
+            ),
+            (
+                "8",
+                "/work/eight",
+                None,
+                Some("hidden role"),
+                None,
+                None,
+                Some(1),
+                None,
+                0,
+                Some("cli"),
+                Some("user"),
+                Some("worker"),
+                None,
+            ),
+            (
+                "9",
+                "/work/nine",
+                None,
+                Some("hidden attach"),
+                None,
+                None,
+                Some(1),
+                None,
+                0,
+                Some("cli"),
+                Some("user"),
+                None,
+                Some("parent"),
+            ),
+        ];
+        for r in rows {
+            let tid = id(r.0.parse().unwrap());
+            db.execute(
+                "INSERT INTO threads VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                rusqlite::params![
+                    tid, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11, r.12
+                ],
+            )
+            .unwrap();
+        }
+        drop(db);
+        // `session_index.jsonl` still overrides `threads.name`.
+        fs::write(
+            dir.0.join("session_index.jsonl"),
+            format!("{{\"id\":\"{}\",\"thread_name\":\"index wins\"}}\n", id(1)),
+        )
+        .unwrap();
+
+        let before_entries = {
+            let mut e: Vec<_> = super::super::entries(&dir.0).collect();
+            e.sort();
+            e
+        };
+        let found = sessions(&dir.0);
+        let after_entries = {
+            let mut e: Vec<_> = super::super::entries(&dir.0).collect();
+            e.sort();
+            e
+        };
+        assert_eq!(after_entries, before_entries, "SQLite read left -wal/-shm");
+        let shown: Vec<_> = found
+            .iter()
+            .map(|s| {
+                (
+                    s.title.as_str(),
+                    s.cwd.to_str().unwrap(),
+                    s.branch.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("index wins", r"C:\dev\proj", Some("main")),
+                ("from title", "/work/two", None),
+                ("from first", "/work/three", None),
+            ]
+        );
+        assert_eq!(
+            found[0].updated,
+            UNIX_EPOCH + Duration::from_millis(1_797_000_000_123)
+        );
+        assert_eq!(
+            found[1].updated,
+            UNIX_EPOCH + Duration::from_secs(1_797_000_005)
+        );
+    }
+
+    #[test]
+    fn falls_back_to_logs_when_sqlite_is_missing_corrupt_or_reverted() {
+        let dir = TempDir::new("codex-sqlite-fallback");
+        let copy_tree = |from: &Path, to: &Path| {
+            let mut stack = vec![(from.to_owned(), to.to_owned())];
+            while let Some((src, dst)) = stack.pop() {
+                fs::create_dir_all(&dst).unwrap();
+                for path in super::super::entries(&src) {
+                    let target = dst.join(super::super::file_name(&path));
+                    if path.is_dir() {
+                        stack.push((path, target));
+                    } else {
+                        fs::copy(path, target).unwrap();
+                    }
+                }
+            }
+        };
+        copy_tree(&fixture(".codex"), &dir.0);
+        // Corrupt DB + reverted session in fixture must both fall back cleanly.
+        fs::write(dir.0.join("state_5.sqlite"), b"not a sqlite db").unwrap();
+        let expected = sessions(&fixture(".codex"));
+        assert_eq!(sessions(&dir.0).len(), expected.len());
+        assert_eq!(sessions(&dir.0)[0].logs.len(), 2);
+
+        // Missing row in valid DB also falls back to the rollout log.
+        let db = Connection::open(dir.0.join("state_6.sqlite")).unwrap();
+        db.execute_batch(TEST_THREADS_SCHEMA).unwrap();
+        drop(db);
+        assert_eq!(sessions(&dir.0).len(), expected.len());
     }
 }
