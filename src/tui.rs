@@ -113,9 +113,15 @@ pub fn run(roots: Roots) -> io::Result<()> {
         }));
         let mut app = App::new(here, roots.clone());
         app.theme_file = theme::file();
-        if let Some(file) = &app.theme_file {
-            app.theme = theme::load(file);
-        }
+        app.color_mode = theme::color_mode();
+        app.theme = match app.color_mode {
+            theme::ColorMode::TrueColor => app
+                .theme_file
+                .as_deref()
+                .map_or(&theme::THEMES[0], theme::load),
+            theme::ColorMode::Basic => &theme::BASIC,
+            theme::ColorMode::Monochrome => &theme::MONOCHROME,
+        };
         let memory = Arc::default();
         chat::write(stage::LIST.as_bytes());
         loop {
@@ -455,6 +461,7 @@ struct App {
     here: PathBuf,
     roots: Roots,
     theme: &'static Theme,
+    color_mode: theme::ColorMode,
     /// Where the name of the theme is kept.
     theme_file: Option<PathBuf>,
     /// What is behind the list, if the theme has something.
@@ -520,6 +527,7 @@ impl App {
             here,
             roots,
             theme: &theme::THEMES[0],
+            color_mode: theme::ColorMode::TrueColor,
             theme_file: None,
             picture: None,
             items: Vec::new(),
@@ -1269,11 +1277,15 @@ impl App {
                 self.filter();
             }
             (_, Some('t')) => {
-                self.theme = self.theme.next();
-                if let Some(file) = &self.theme_file
-                    && let Err(e) = theme::save(file, self.theme)
-                {
-                    self.message = Some(format!("cannot save the theme: {e}"));
+                if self.color_mode != theme::ColorMode::TrueColor {
+                    self.message = Some("Themes are disabled in basic/no-color mode.".to_owned());
+                } else {
+                    self.theme = self.theme.next();
+                    if let Some(file) = &self.theme_file
+                        && let Err(e) = theme::save(file, self.theme)
+                    {
+                        self.message = Some(format!("cannot save the theme: {e}"));
+                    }
                 }
             }
             // Esc undoes one thing at a time: the message, the search, the picker itself.
@@ -4552,5 +4564,29 @@ mod tests {
             );
         }
         assert_eq!(age(SystemTime::now() + Duration::from_secs(100)), "now");
+    }
+
+    #[test]
+    fn degraded_color_mode_disables_theme_cycling_without_overwriting_saved_theme() {
+        let dir = TempDir::new("tui-color-mode");
+        let file = dir.0.join("theme");
+        theme::save(&file, &THEMES[2]).unwrap();
+        for (mode, expected_theme) in [
+            (theme::ColorMode::Basic, &theme::BASIC),
+            (theme::ColorMode::Monochrome, &theme::MONOCHROME),
+        ] {
+            let mut app = mock_up();
+            app.theme_file = Some(file.clone());
+            app.color_mode = mode;
+            app.theme = expected_theme;
+            ctrl(&mut app, 't');
+            assert_eq!(app.theme.name, expected_theme.name);
+            assert_eq!(
+                app.message.as_deref(),
+                Some("Themes are disabled in basic/no-color mode.")
+            );
+            assert_eq!(theme::load(&file).name, THEMES[2].name);
+            let _ = screen(&mut app, 100, 28);
+        }
     }
 }

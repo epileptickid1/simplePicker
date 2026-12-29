@@ -1,5 +1,7 @@
 //! The colors of the screen.
 
+use std::env;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -8,6 +10,82 @@ use ratatui::style::{Color, Style};
 use crate::art::Art;
 use crate::session::{Agent, Status};
 use crate::system;
+
+/// Color capability selected from the terminal environment.
+/// TrueColor is the default everywhere except explicit `NO_COLOR` or bare consoles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorMode {
+    TrueColor,
+    Basic,
+    Monochrome,
+}
+
+pub fn color_mode() -> ColorMode {
+    let no_color = env::var_os("NO_COLOR");
+    let term = env::var("TERM").ok();
+    let colorterm = env::var("COLORTERM").ok();
+    color_mode_from(no_color.as_deref(), term.as_deref(), colorterm.as_deref())
+}
+
+fn color_mode_from(
+    no_color: Option<&OsStr>,
+    term: Option<&str>,
+    colorterm: Option<&str>,
+) -> ColorMode {
+    if no_color.is_some_and(|v| !v.is_empty() && v != "0") {
+        return ColorMode::Monochrome;
+    }
+    if colorterm
+        .is_some_and(|v| v.eq_ignore_ascii_case("truecolor") || v.eq_ignore_ascii_case("24bit"))
+    {
+        return ColorMode::TrueColor;
+    }
+    if let Some(term) = term {
+        if term.eq_ignore_ascii_case("dumb") {
+            return ColorMode::Monochrome;
+        }
+        let lower = term.to_ascii_lowercase();
+        if lower == "linux" || lower.starts_with("linux-") {
+            return ColorMode::Basic;
+        }
+    }
+    ColorMode::TrueColor
+}
+
+/// ANSI-16 fallback for bare consoles (`TERM=linux`).
+pub static BASIC: Theme = Theme {
+    name: "basic",
+    base: Style::new(),
+    dim: Color::Gray,
+    frame: Color::DarkGray,
+    message: Color::Yellow,
+    statuses: [Color::Yellow, Color::Green, Color::Cyan, Color::DarkGray],
+    selected: Style::new().fg(Color::White).bg(Color::Blue),
+    found: Style::new().fg(Color::Black).bg(Color::Yellow),
+    agents: [
+        Color::Red,
+        Color::Cyan,
+        Color::Magenta,
+        Color::Yellow,
+        Color::Green,
+        Color::Gray,
+    ],
+    art: None,
+};
+
+/// Colorless fallback for `NO_COLOR=1` and `TERM=dumb`.
+pub static MONOCHROME: Theme = Theme {
+    name: "mono",
+    base: Style::new(),
+    dim: Color::Reset,
+    frame: Color::Reset,
+    message: Color::Reset,
+    statuses: [Color::Reset; 4],
+    selected: Style::new().reversed(),
+    found: Style::new().reversed().bold(),
+    agents: [Color::Reset; 6],
+    art: None,
+};
 
 pub struct Theme {
     pub name: &'static str,
@@ -417,5 +495,72 @@ mod tests {
         }
         fs::write(dir.0.join("file"), "").unwrap();
         assert!(save(&dir.0.join("file").join("theme"), &THEMES[1]).is_err());
+    }
+
+    #[test]
+    fn selects_color_mode_and_degraded_themes_have_no_rgb() {
+        let mode = |no_color: Option<&str>, term: Option<&str>, colorterm: Option<&str>| {
+            color_mode_from(no_color.map(OsStr::new), term, colorterm)
+        };
+        assert_eq!(
+            mode(Some("1"), Some("xterm-256color"), Some("truecolor")),
+            ColorMode::Monochrome
+        );
+        assert_eq!(mode(Some("yes"), None, None), ColorMode::Monochrome);
+        assert_eq!(
+            mode(Some("0"), Some("xterm-256color"), None),
+            ColorMode::TrueColor
+        );
+        assert_eq!(
+            mode(Some(""), Some("xterm-256color"), None),
+            ColorMode::TrueColor
+        );
+        assert_eq!(mode(None, Some("linux"), None), ColorMode::Basic);
+        assert_eq!(mode(None, Some("linux-16color"), None), ColorMode::Basic);
+        assert_eq!(
+            mode(None, Some("linux"), Some("truecolor")),
+            ColorMode::TrueColor
+        );
+        assert_eq!(
+            mode(None, Some("linux"), Some("24bit")),
+            ColorMode::TrueColor
+        );
+        assert_eq!(mode(None, Some("dumb"), None), ColorMode::Monochrome);
+        assert_eq!(
+            mode(None, Some("dumb"), Some("24bit")),
+            ColorMode::TrueColor
+        );
+        assert_eq!(
+            mode(None, Some("xterm-256color"), None),
+            ColorMode::TrueColor
+        );
+        assert_eq!(mode(None, None, None), ColorMode::TrueColor);
+
+        for theme in [&BASIC, &MONOCHROME] {
+            assert!(theme.art.is_none());
+            let colors = [
+                theme.base.fg,
+                theme.base.bg,
+                Some(theme.dim),
+                Some(theme.frame),
+                Some(theme.message),
+                theme.selected.fg,
+                theme.selected.bg,
+                theme.found.fg,
+                theme.found.bg,
+            ];
+            for color in colors
+                .into_iter()
+                .flatten()
+                .chain(theme.statuses)
+                .chain(theme.agents)
+            {
+                assert!(
+                    !matches!(color, Color::Rgb(..)),
+                    "{}: {color:?}",
+                    theme.name
+                );
+            }
+        }
     }
 }
