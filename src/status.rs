@@ -13,7 +13,6 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use tungstenite::{Message, WebSocket};
 
 use crate::session::{Agent, Status};
 use crate::sources::{self, Roots, agy, copilot, kimi, opencode};
@@ -408,7 +407,7 @@ fn codex_sessions(
     connection: impl Read + Write,
     changed: &AtomicBool,
 ) -> Option<HashMap<String, Open>> {
-    let (socket, _) = tungstenite::client("ws://localhost/", connection).ok()?;
+    let socket = ws::connect(connection).ok()?;
     let mut server = Server { socket, calls: 0 };
     let name = json!({"name": CODEX_CLIENT, "version": env!("CARGO_PKG_VERSION")});
     let hello = server.call("initialize", json!({"clientInfo": name}))?;
@@ -430,7 +429,7 @@ fn codex_sessions(
         }
     }
     // The server does not answer to this. It does not matter if it fails: everything is known.
-    let _ = server.socket.close(None);
+    let _ = server.socket.close();
     Some(open)
 }
 
@@ -461,13 +460,13 @@ fn codex_session(status: &Value) -> Option<Open> {
 
 /// JSON-RPC over WebSocket.
 struct Server<S> {
-    socket: WebSocket<S>,
+    socket: ws::Ws<S>,
     calls: u64,
 }
 
 impl<S: Read + Write> Server<S> {
     fn send(&mut self, message: &Value) -> Option<()> {
-        self.socket.send(message.to_string().into()).ok()
+        self.socket.send_text(&message.to_string()).ok()
     }
 
     /// The result of a method, null if the server refuses. `None` if the connection is lost.
@@ -475,15 +474,478 @@ impl<S: Read + Write> Server<S> {
         self.calls += 1;
         self.send(&json!({"id": self.calls, "method": method, "params": params}))?;
         loop {
-            let Message::Text(text) = self.socket.read().ok()? else {
-                continue;
-            };
+            let text = self.socket.read_text().ok()?;
             let mut message: Value = serde_json::from_str(&text).ok()?;
             // News and questions of the server come in between.
             if message["id"] == self.calls && message["method"].is_null() {
                 return Some(message["result"].take());
             }
         }
+    }
+}
+
+/// Minimal local RFC 6455 WebSocket client for `ws://localhost/` (no TLS, no compression).
+mod ws {
+    use std::io::{self, ErrorKind, Read, Write};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    const MAX_HEADER_BYTES: usize = 16 * 1024;
+    const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+    pub struct Ws<S> {
+        stream: S,
+        buf: Vec<u8>,
+        pos: usize,
+        rng: u64,
+    }
+
+    #[cfg(test)]
+    pub enum Frame {
+        Text(String),
+        Close,
+        Other,
+    }
+
+    pub fn connect<S: Read + Write>(stream: S) -> io::Result<Ws<S>> {
+        let mut ws = Ws::new(stream);
+        let key_bytes: [u8; 16] = [ws.next_u64().to_le_bytes(), ws.next_u64().to_le_bytes()]
+            .concat()
+            .try_into()
+            .expect("16 bytes");
+        let key = base64(&key_bytes);
+        let request = format!(
+            "GET / HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: {key}\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ws.stream.write_all(request.as_bytes())?;
+        ws.stream.flush()?;
+        let headers = ws.read_headers()?;
+        let headers = std::str::from_utf8(&headers)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid handshake UTF-8"))?;
+        let mut lines = headers.split("\r\n");
+        let status = lines.next().unwrap_or_default();
+        let is_101 = status
+            .strip_prefix("HTTP/1.1 101")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+        let (mut upgrade, mut connection, mut accept) = (false, false, None);
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("upgrade") {
+                upgrade = value.eq_ignore_ascii_case("websocket");
+            } else if name.eq_ignore_ascii_case("connection") {
+                connection = value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("upgrade"));
+            } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
+                accept = Some(value);
+            }
+        }
+        let expected = accept_key(&key);
+        if !is_101 || !upgrade || !connection || accept != Some(expected.as_str()) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid websocket handshake",
+            ));
+        }
+        Ok(ws)
+    }
+
+    impl<S: Read + Write> Ws<S> {
+        fn new(stream: S) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            let addr = &stream as *const S as usize as u64;
+            let seed = nanos ^ u64::from(std::process::id()).rotate_left(17) ^ addr.rotate_left(31);
+            Self {
+                stream,
+                buf: Vec::new(),
+                pos: 0,
+                rng: seed.max(0x9e37_79b9_7f4a_7c15),
+            }
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.rng;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.rng = x;
+            x
+        }
+
+        fn mask(&mut self) -> [u8; 4] {
+            self.next_u64().to_le_bytes()[..4].try_into().unwrap()
+        }
+
+        fn read_headers(&mut self) -> io::Result<Vec<u8>> {
+            let mut chunk = [0_u8; 1024];
+            loop {
+                let unread = &self.buf[self.pos..];
+                if let Some(end) = unread.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = unread[..end].to_vec();
+                    self.pos += end + 4;
+                    if self.pos == self.buf.len() {
+                        self.buf.clear();
+                        self.pos = 0;
+                    }
+                    return Ok(headers);
+                }
+                if unread.len() >= MAX_HEADER_BYTES {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "handshake headers too large",
+                    ));
+                }
+                match self.stream.read(&mut chunk) {
+                    Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                    Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        fn read_exact_buf(&mut self, mut dst: &mut [u8]) -> io::Result<()> {
+            while !dst.is_empty() {
+                if self.pos < self.buf.len() {
+                    let avail = self.buf.len() - self.pos;
+                    let take = avail.min(dst.len());
+                    dst[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                    self.pos += take;
+                    dst = &mut dst[take..];
+                    if self.pos == self.buf.len() {
+                        self.buf.clear();
+                        self.pos = 0;
+                    }
+                } else {
+                    self.stream.read_exact(dst)?;
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        fn write_frame(&mut self, opcode: u8, payload: &[u8], masked: bool) -> io::Result<()> {
+            let mut head = Vec::with_capacity(14);
+            head.push(0x80 | opcode);
+            let mask_bit = if masked { 0x80 } else { 0 };
+            let len = payload.len();
+            if len < 126 {
+                head.push(mask_bit | len as u8);
+            } else if len <= u16::MAX as usize {
+                head.push(mask_bit | 126);
+                head.extend_from_slice(&(len as u16).to_be_bytes());
+            } else {
+                head.push(mask_bit | 127);
+                head.extend_from_slice(&(len as u64).to_be_bytes());
+            }
+            if masked {
+                let key = self.mask();
+                head.extend_from_slice(&key);
+                self.stream.write_all(&head)?;
+                let mut buf = Vec::with_capacity(len.min(8192));
+                for chunk in payload.chunks(8192) {
+                    buf.clear();
+                    buf.extend(chunk.iter().enumerate().map(|(i, &b)| b ^ key[i & 3]));
+                    self.stream.write_all(&buf)?;
+                }
+            } else {
+                self.stream.write_all(&head)?;
+                self.stream.write_all(payload)?;
+            }
+            self.stream.flush()
+        }
+
+        pub fn send_text(&mut self, text: &str) -> io::Result<()> {
+            self.write_frame(0x1, text.as_bytes(), true)
+        }
+
+        pub fn close(&mut self) -> io::Result<()> {
+            self.write_frame(0x8, &[], true)
+        }
+
+        fn read_raw_frame(&mut self) -> io::Result<(bool, u8, Vec<u8>)> {
+            let mut head = [0_u8; 2];
+            self.read_exact_buf(&mut head)?;
+            let fin = head[0] & 0x80 != 0;
+            if head[0] & 0x70 != 0 {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "unexpected websocket RSV bits",
+                ));
+            }
+            let opcode = head[0] & 0x0f;
+            let masked = head[1] & 0x80 != 0;
+            let len: u64 = match head[1] & 0x7f {
+                n @ 0..=125 => n.into(),
+                126 => {
+                    let mut ext = [0_u8; 2];
+                    self.read_exact_buf(&mut ext)?;
+                    u16::from_be_bytes(ext).into()
+                }
+                _ => {
+                    let mut ext = [0_u8; 8];
+                    self.read_exact_buf(&mut ext)?;
+                    u64::from_be_bytes(ext)
+                }
+            };
+            if len > MAX_PAYLOAD_BYTES as u64 || (opcode >= 0x8 && (!fin || len > 125)) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid websocket frame length",
+                ));
+            }
+            let mask = if masked {
+                let mut key = [0_u8; 4];
+                self.read_exact_buf(&mut key)?;
+                Some(key)
+            } else {
+                None
+            };
+            let mut payload = vec![0_u8; len as usize];
+            self.read_exact_buf(&mut payload)?;
+            if let Some(key) = mask {
+                for (i, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= key[i & 3];
+                }
+            }
+            Ok((fin, opcode, payload))
+        }
+
+        fn read_message(&mut self, mask_pong: bool) -> io::Result<(u8, Vec<u8>)> {
+            let mut frag: Option<(u8, Vec<u8>)> = None;
+            loop {
+                let (fin, opcode, payload) = self.read_raw_frame()?;
+                match opcode {
+                    0x8 => return Ok((0x8, payload)),
+                    0x9 => self.write_frame(0xA, &payload, mask_pong)?,
+                    0xA => {}
+                    0x1 | 0x2 => {
+                        if frag.is_some() {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidData,
+                                "unexpected fragmented frame start",
+                            ));
+                        }
+                        if fin {
+                            return Ok((opcode, payload));
+                        }
+                        frag = Some((opcode, payload));
+                    }
+                    0x0 => {
+                        let Some((_, data)) = frag.as_mut() else {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidData,
+                                "unexpected continuation frame",
+                            ));
+                        };
+                        if data.len() + payload.len() > MAX_PAYLOAD_BYTES {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidData,
+                                "websocket message too large",
+                            ));
+                        }
+                        data.extend_from_slice(&payload);
+                        if fin {
+                            return Ok(frag.take().unwrap());
+                        }
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "unknown websocket opcode",
+                        ));
+                    }
+                }
+            }
+        }
+
+        pub fn read_text(&mut self) -> io::Result<String> {
+            loop {
+                let (opcode, data) = self.read_message(true)?;
+                if opcode == 0x8 {
+                    return Err(ErrorKind::UnexpectedEof.into());
+                }
+                if opcode == 0x1 {
+                    return String::from_utf8(data).map_err(|_| {
+                        io::Error::new(ErrorKind::InvalidData, "invalid websocket UTF-8")
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub struct TestServer<S>(Ws<S>);
+
+    #[cfg(test)]
+    pub fn accept<S: Read + Write>(stream: S) -> io::Result<TestServer<S>> {
+        let mut ws = Ws::new(stream);
+        let headers = ws.read_headers()?;
+        let headers = std::str::from_utf8(&headers)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid request UTF-8"))?;
+        let key = headers.split("\r\n").skip(1).find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("sec-websocket-key")
+                .then_some(value.trim())
+        });
+        let key = key.ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing key"))?;
+        let accept = accept_key(key);
+        let reply = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        ws.stream.write_all(reply.as_bytes())?;
+        ws.stream.flush()?;
+        Ok(TestServer(ws))
+    }
+
+    #[cfg(test)]
+    impl<S: Read + Write> TestServer<S> {
+        pub fn read(&mut self) -> io::Result<Frame> {
+            match self.0.read_message(false)? {
+                (0x1, data) => String::from_utf8(data)
+                    .map(Frame::Text)
+                    .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid UTF-8")),
+                (0x8, _) => Ok(Frame::Close),
+                _ => Ok(Frame::Other),
+            }
+        }
+
+        pub fn send_text(&mut self, text: &str) -> io::Result<()> {
+            self.0.write_frame(0x1, text.as_bytes(), false)
+        }
+
+        pub fn send_ping(&mut self, data: &[u8]) -> io::Result<()> {
+            self.0.write_frame(0x9, data, false)
+        }
+
+        pub fn send_raw_frame(&mut self, fin: bool, opcode: u8, payload: &[u8]) -> io::Result<()> {
+            let mut head = Vec::with_capacity(10);
+            head.push((if fin { 0x80 } else { 0 }) | opcode);
+            let len = payload.len();
+            if len < 126 {
+                head.push(len as u8);
+            } else if len <= u16::MAX as usize {
+                head.push(126);
+                head.extend_from_slice(&(len as u16).to_be_bytes());
+            } else {
+                head.push(127);
+                head.extend_from_slice(&(len as u64).to_be_bytes());
+            }
+            self.0.stream.write_all(&head)?;
+            self.0.stream.write_all(payload)?;
+            self.0.stream.flush()
+        }
+
+        pub fn get_mut(&mut self) -> &mut S {
+            &mut self.0.stream
+        }
+    }
+
+    fn accept_key(key: &str) -> String {
+        let mut input = Vec::with_capacity(key.len() + GUID.len());
+        input.extend_from_slice(key.as_bytes());
+        input.extend_from_slice(GUID.as_bytes());
+        base64(&sha1(&input))
+    }
+
+    /// RFC 3174 SHA-1, used only for the WebSocket handshake digest.
+    fn sha1(data: &[u8]) -> [u8; 20] {
+        let mut state: [u32; 5] = [
+            0x6745_2301,
+            0xefcd_ab89,
+            0x98ba_dcfe,
+            0x1032_5476,
+            0xc3d2_e1f0,
+        ];
+        let whole = data.len() - data.len() % 64;
+        let mut end = data[whole..].to_vec();
+        end.push(0x80);
+        end.resize(
+            end.len().next_multiple_of(64) + if end.len() > 56 { 64 } else { 0 },
+            0,
+        );
+        let len = end.len();
+        end[len - 8..].copy_from_slice(&(data.len() as u64 * 8).to_be_bytes());
+
+        let (blocks, _) = data[..whole].as_chunks::<64>();
+        let (last, _) = end.as_chunks::<64>();
+        for block in blocks.iter().chain(last) {
+            let mut w = [0_u32; 80];
+            for (word, bytes) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
+                *word = u32::from_be_bytes(*bytes);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = state;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..20 => ((b & c) | (!b & d), 0x5a82_7999),
+                    20..40 => (b ^ c ^ d, 0x6ed9_eba1),
+                    40..60 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                    _ => (b ^ c ^ d, 0xca62_c1d6),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                (e, d, c, b, a) = (d, c, b.rotate_left(30), a, temp);
+            }
+            for (sum, word) in state.iter_mut().zip([a, b, c, d, e]) {
+                *sum = sum.wrapping_add(word);
+            }
+        }
+        let mut out = [0_u8; 20];
+        for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+            *bytes = word.to_be_bytes();
+        }
+        out
+    }
+
+    fn base64(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+        for chunk in data.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+            let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 63) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(triple & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub fn test_accept_key(key: &str) -> String {
+        accept_key(key)
     }
 }
 
@@ -1433,24 +1895,24 @@ mod tests {
     /// A made-up server for one client. Returns the messages it has got.
     /// `answer` gives everything the server sends after a message.
     fn serve(client: impl Read + Write, answer: fn(&Value) -> Vec<Value>) -> Vec<Value> {
-        let Ok(mut client) = tungstenite::accept(client) else {
+        let Ok(mut client) = ws::accept(client) else {
             panic!("this is not a client");
         };
         let mut got = Vec::new();
         loop {
             match client.read() {
-                Ok(Message::Text(text)) => {
+                Ok(ws::Frame::Text(text)) => {
                     let message = serde_json::from_str(&text).unwrap();
-                    client.send(Message::Ping("ping".into())).unwrap();
+                    client.send_ping(b"ping").unwrap();
                     for answer in answer(&message) {
                         if answer.is_null() {
                             return got;
                         }
-                        client.send(answer.to_string().into()).unwrap();
+                        client.send_text(&answer.to_string()).unwrap();
                     }
                     got.push(message);
                 }
-                Ok(Message::Close(_)) => {
+                Ok(ws::Frame::Close) => {
                     got.push(json!("close"));
                     // Codex does not say goodbye, the client must leave without waiting for it.
                     assert!(matches!(client.get_mut().read(&mut [0]), Ok(0) | Err(_)));
@@ -1590,12 +2052,12 @@ mod tests {
             let changed = AtomicBool::new(false);
             thread::scope(|scope| {
                 scope.spawn(|| codex_sessions(Pipes(from_server, to_server), &changed));
-                let mut server = tungstenite::accept(Pipes(from_client, to_client)).unwrap();
-                let Message::Text(text) = server.read().unwrap() else {
+                let mut server = ws::accept(Pipes(from_client, to_client)).unwrap();
+                let ws::Frame::Text(text) = server.read().unwrap() else {
                     panic!("this is not a greeting");
                 };
                 let message: Value = serde_json::from_str(&text).unwrap();
-                server.send(hello(&message).to_string().into()).unwrap();
+                server.send_text(&hello(&message).to_string()).unwrap();
                 // Nothing else is asked.
                 assert!(server.read().is_err());
             });
@@ -1683,5 +2145,51 @@ mod tests {
         free.try_lock().unwrap();
         held.unlock().unwrap();
         assert_eq!(locked(&locks), ["free"]);
+    }
+
+    #[test]
+    fn websocket_handles_rfc6455_edge_cases() {
+        // RFC 6455 Section 1.3 handshake vector.
+        assert_eq!(
+            ws::test_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+
+        // Fragmented text with interleaved Ping, plus 16-bit (>125) and 64-bit (>65535) payloads.
+        let (from_client, to_server) = io::pipe().unwrap();
+        let (from_server, to_client) = io::pipe().unwrap();
+        let medium = "m".repeat(300);
+        let large = "l".repeat(70_000);
+        let medium_s = medium.clone();
+        let large_s = large.clone();
+        let server = thread::spawn(move || {
+            let mut server = ws::accept(Pipes(from_client, to_client)).unwrap();
+            server.send_raw_frame(false, 0x1, b"hel").unwrap();
+            server.send_ping(b"mid").unwrap();
+            server.send_raw_frame(true, 0x0, b"lo").unwrap();
+            server.send_text(&medium_s).unwrap();
+            server.send_text(&large_s).unwrap();
+            assert!(matches!(server.read().unwrap(), ws::Frame::Text(t) if t == medium_s));
+            assert!(matches!(server.read().unwrap(), ws::Frame::Text(t) if t == large_s));
+            assert!(matches!(server.read().unwrap(), ws::Frame::Close));
+        });
+        let mut client = ws::connect(Pipes(from_server, to_server)).unwrap();
+        assert_eq!(client.read_text().unwrap(), "hello");
+        assert_eq!(client.read_text().unwrap(), medium);
+        assert_eq!(client.read_text().unwrap(), large);
+        client.send_text(&medium).unwrap();
+        client.send_text(&large).unwrap();
+        client.close().unwrap();
+        server.join().unwrap();
+
+        // Invalid Sec-WebSocket-Accept header is rejected.
+        let bad_accept = concat!(
+            "HTTP/1.1 101 Switching Protocols\r\n",
+            "Upgrade: websocket\r\n",
+            "Connection: Upgrade\r\n",
+            "Sec-WebSocket-Accept: wrong==\r\n\r\n"
+        );
+        assert!(ws::connect(Pipes(bad_accept.as_bytes(), io::sink())).is_err());
+        assert!(ws::connect(Pipes(&b"HTTP/1.1 404 Not Found\r\n\r\n"[..], io::sink())).is_err());
     }
 }
