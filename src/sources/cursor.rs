@@ -270,8 +270,10 @@ fn solve(parts: &[&str], idx: usize, current: &Path, budget: &mut usize) -> Opti
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs;
 
+    #[cfg(unix)]
     use rusqlite::Connection;
 
     use super::*;

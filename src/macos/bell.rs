@@ -260,3 +260,57 @@ fn whole(bytes: &[u8]) -> usize {
     }
     bytes.len()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::sync::mpsc;
+    use std::{env, thread};
+
+    use super::*;
+    use crate::system::console::{Console, type_in};
+
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    /// `reads_the_keys_of_its_terminal` starts it in a console.
+    #[test]
+    #[ignore = "it needs a terminal of its own"]
+    fn in_a_terminal() {
+        const PAUSE: Duration = Duration::from_millis(50);
+        let bell = Bell::new().unwrap();
+        assert!(bell.is_empty().unwrap());
+        let start = Instant::now();
+        bell.wait(PAUSE).unwrap();
+        assert!(start.elapsed() >= PAUSE);
+        println!("ready");
+        bell.wait(PATIENCE).unwrap();
+        assert!(bell.take().unwrap().text.starts_with('x'));
+    }
+
+    #[test]
+    fn reads_the_keys_of_its_terminal() {
+        let (console, input, mut picture) = Console::open((80, 25), None).unwrap();
+        let test = "system::bell::tests::in_a_terminal";
+        let args = ["--exact", test, "--ignored", "--nocapture"].map(OsString::from);
+        let agent = console.start(&env::current_exe().unwrap(), &args).unwrap();
+        let (drawn, news) = mpsc::channel();
+        thread::spawn(move || {
+            let mut part = [0; 1000];
+            while let Ok(len @ 1..) = picture.read(&mut part) {
+                let _ = drawn.send(String::from_utf8_lossy(&part[..len]).into_owned());
+            }
+        });
+        let mut text = String::new();
+        while !text.contains("ready") {
+            match news.recv_timeout(PATIENCE) {
+                Ok(part) => text += &part,
+                Err(e) => panic!("{e}: {text:?}"),
+            }
+        }
+        type_in(&input, b"x\r").unwrap();
+        let status = agent.wait(Some(PATIENCE));
+        drop(console);
+        text.extend(news.iter());
+        assert!(status.is_some_and(|status| status.success()), "{text:?}");
+    }
+}

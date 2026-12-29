@@ -67,7 +67,12 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked --target "$TARGET" -- -D warnings
       - if: matrix.test
-        run: cargo test --release --locked --target "$TARGET"
+        run: |
+          # The page of the run shows what has failed.
+          cargo test --release --locked --target "$TARGET" 2>&1 | tee test.txt || {
+            grep -A3 -E 'panicked at|^error|FAILED' test.txt | head -40 | sed 's/^/::error::/'
+            exit 1
+          }
       - run: cargo build --release --locked --target "$TARGET"
       - name: Smoke check binary
         run: |

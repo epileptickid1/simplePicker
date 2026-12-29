@@ -15,11 +15,12 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+use std::{mem, ptr};
 
 pub use std::os::fd::OwnedFd as Handle;
 
@@ -120,26 +121,38 @@ pub(crate) fn set_nonblock(fd: RawFd) -> io::Result<()> {
     }
 }
 
-/// Waits until any descriptor is readable/closed or `limit` elapses.
+/// Waits until any descriptor is readable/closed or `limit` elapses. `poll` cannot do it: on macOS
+/// it does not support `/dev/tty` and returns at once, as if a key was pressed.
 fn wait_for<const N: usize>(files: [RawFd; N], limit: Duration) -> io::Result<[bool; N]> {
-    let mut files = files.map(|fd| libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    });
-    let timeout = if limit == Duration::MAX {
-        -1
-    } else if limit.is_zero() {
-        0
-    } else {
-        limit.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+    /// More seconds than that are an error for `select`.
+    const LONGEST: u64 = 100_000_000;
+    let mut last = 0;
+    // SAFETY: a set of zeros is an empty one.
+    let mut ready: libc::fd_set = unsafe { mem::zeroed() };
+    for fd in files {
+        if !(0..libc::FD_SETSIZE as RawFd).contains(&fd) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        // SAFETY: the number fits into the set.
+        unsafe { libc::FD_SET(fd, &mut ready) };
+        last = last.max(fd);
+    }
+    let mut rest = libc::timeval {
+        tv_sec: limit.as_secs().min(LONGEST) as libc::time_t,
+        tv_usec: limit.subsec_micros() as libc::suseconds_t,
     };
-    // SAFETY: `files` holds `N` initialized `pollfd` entries.
-    let result = unsafe { libc::poll(files.as_mut_ptr(), N as libc::nfds_t, timeout) };
+    let rest = match limit {
+        Duration::MAX => ptr::null_mut(),
+        _ => &raw mut rest,
+    };
+    let none = ptr::null_mut();
+    // SAFETY: the set and the time are valid, and the other sets may be null.
+    let result = unsafe { libc::select(last + 1, &mut ready, none, none, rest) };
     match check(result) {
         Err(e) if e.kind() != ErrorKind::Interrupted => Err(e),
         Err(_) => Ok([false; N]),
-        Ok(_) => Ok(files.map(|file| file.revents != 0)),
+        // SAFETY: all numbers were put into the set above.
+        Ok(_) => Ok(files.map(|fd| unsafe { libc::FD_ISSET(fd, &ready) })),
     }
 }
 

@@ -3,7 +3,7 @@
 A terminal picker for the sessions of Claude Code, Codex, agy, Kimi Code, GitHub Copilot CLI, OpenCode, Cursor CLI, Qwen Code, Cline, Goose, Kilo Code, Crush, Kiro CLI, pi, Oh My Pi, Grok Build, Factory Droid, Mistral Vibe and Hermes: find a chat in any project, see what it is doing, press `Enter` to go on with it. Go back to the list or to another chat at any time, the agent goes on working.
 
 - Searches titles, projects and your own messages, even if you typed in the wrong keyboard layout.
-- Shows live statuses for Claude Code, Codex, agy, Kimi Code, GitHub Copilot CLI and OpenCode (OpenCode and older versions of Kimi Code tell it only while they are busy). The other agents are listed and resumed without live status circles so `Enter` opens them at once.
+- Shows live statuses for Claude Code, Codex, agy, Kimi Code, GitHub Copilot CLI and OpenCode (OpenCode and older versions of Kimi Code tell it only while they are busy). The other agents have no circles yet, so simplePicker does not know whether their chats are open in another window or still working.
 - Keeps the list up to date by itself while chats go on in other windows.
 - Keeps any number of chats open at once and switches between them with one key.
 - Starts a new chat with any installed agent in any folder.
@@ -22,11 +22,13 @@ Windows, in PowerShell:
 irm https://github.com/epileptickid1/simplePicker/releases/latest/download/install.ps1 | iex
 ```
 
-Linux:
+Linux and macOS:
 
 ```
 curl -fsSL https://github.com/epileptickid1/simplePicker/releases/latest/download/install.sh | sh
 ```
+
+The version for macOS and the agents without circles are new and have only passed automatic tests. If something is wrong there, please open an issue.
 
 This needs no administrator rights. It downloads the program, compares its checksum and puts it into `~/.local/bin`, on Windows it also adds this folder to your `PATH`. Then run `spick` in any folder. You can also download `spick.exe` or `spick` from the [releases](https://github.com/epileptickid1/simplePicker/releases) and put it wherever you like.
 

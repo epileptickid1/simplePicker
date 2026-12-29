@@ -56,6 +56,7 @@ pub struct Memory {
     kilo: Vec<Found>,
     crush: Vec<Found>,
     kiro: Known,
+    kiro_v2: Vec<Found>,
     pi: Known,
     omp: Known,
     grok: Known,
@@ -85,6 +86,7 @@ impl Memory {
                 &roots.kiro_data,
                 &roots.kiro_sessions,
                 &mut self.kiro,
+                &mut self.kiro_v2,
                 all,
             ));
             found.extend(pi::list(&roots.pi, &mut self.pi, all, Agent::Pi, None));

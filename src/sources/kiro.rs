@@ -17,16 +17,27 @@ use crate::session::{Agent, Details, Log, Session};
 
 const MAX_META_BYTES: u64 = 2 * 1024 * 1024;
 
-pub fn list(data_dir: &Path, sessions_dir: &Path, known: &mut Known, all: bool) -> Vec<Found> {
-    let mut by_id: HashMap<String, Found> = HashMap::new();
+/// `known_v2` are the sessions of the database from the last time. They stay if it cannot be read at
+/// this moment.
+pub fn list(
+    data_dir: &Path,
+    sessions_dir: &Path,
+    known: &mut Known,
+    known_v2: &mut Vec<Found>,
+    all: bool,
+) -> Vec<Found> {
     let db = data_dir.join("data.sqlite3");
-    if db.is_file()
-        && let Some(conn) = super::database(&db)
+    if !db.is_file() {
+        known_v2.clear();
+    } else if let Some(found) =
+        super::database(&db).and_then(|conn| list_v2(&conn, &db, known_v2).ok())
     {
-        for found in list_v2(&conn, &db) {
-            by_id.insert(found.session.id.clone(), found);
-        }
+        *known_v2 = found;
     }
+    let mut by_id: HashMap<String, Found> = known_v2
+        .iter()
+        .map(|found| (found.session.id.clone(), found.clone()))
+        .collect();
     let meta_files: Vec<_> = super::entries(sessions_dir)
         .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "json"))
         .map(|p| [p.clone(), p.with_extension("jsonl")])
@@ -57,31 +68,46 @@ fn epoch(raw: i64) -> SystemTime {
     }
 }
 
-fn list_v2(db: &Connection, file: &Path) -> Vec<Found> {
-    let Ok(mut stmt) = db.prepare(
-        "SELECT key, conversation_id, substr(value, 1, 262144), updated_at FROM conversations_v2",
-    ) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
+/// A conversation is one JSON text and can be many megabytes long. It is only read if it is new or
+/// has changed, its size is known without that.
+fn list_v2(db: &Connection, file: &Path, known: &[Found]) -> rusqlite::Result<Vec<Found>> {
+    let known: HashMap<_, _> = known
+        .iter()
+        .map(|found| {
+            let Session { cwd, id, .. } = &found.session;
+            ((cwd.as_path(), id.as_str()), found)
+        })
+        .collect();
+    let mut stmt = db.prepare(
+        "SELECT key, conversation_id, octet_length(value), updated_at FROM conversations_v2",
+    )?;
+    let mut value =
+        db.prepare("SELECT value FROM conversations_v2 WHERE key = ?1 AND conversation_id = ?2")?;
+    let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
+            row.get::<_, i64>(2)?,
             row.get::<_, i64>(3)?,
         ))
-    }) else {
-        return Vec::new();
-    };
+    })?;
     let mut out = Vec::new();
-    for (cwd, id, value, updated_at) in rows.flatten() {
+    for (cwd, id, size, updated_at) in rows.flatten() {
         if cwd.is_empty() || id.is_empty() {
             continue;
         }
         let updated = epoch(updated_at);
-        let title = v2_prompts(&value)
-            .into_iter()
-            .next()
+        let stamp = Some((updated, size.cast_unsigned()));
+        if let Some(&found) = known.get(&(Path::new(&cwd), id.as_str()))
+            && found.stamp == stamp
+        {
+            out.push(found.clone());
+            continue;
+        }
+        let value = value.query_row([&cwd, &id], |row| row.get::<_, String>(0));
+        let title = value
+            .ok()
+            .and_then(|value| v2_prompts(&value).into_iter().next())
             .and_then(|p| super::title(&p))
             .unwrap_or_else(|| id.clone());
         out.push(Found {
@@ -97,10 +123,10 @@ fn list_v2(db: &Connection, file: &Path) -> Vec<Found> {
                     until: None,
                 }],
             },
-            stamp: Some((updated, value.len() as u64)),
+            stamp,
         });
     }
-    out
+    Ok(out)
 }
 
 fn session_v3(meta_path: &Path, events_path: &Path) -> Option<Session> {
@@ -282,7 +308,7 @@ pub fn load(session: &Session) -> Details {
     if path.extension().is_some_and(|e| e == "sqlite3") {
         let value = super::database(path).and_then(|db| {
             db.query_row(
-                "SELECT substr(value, 1, 262144) FROM conversations_v2 WHERE conversation_id = ?1",
+                "SELECT value FROM conversations_v2 WHERE conversation_id = ?1",
                 [&session.id],
                 |row| row.get::<_, String>(0),
             )
@@ -330,6 +356,8 @@ pub fn files(session: &Session) -> Result<Vec<PathBuf>, String> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::sources::TempDir;
 
@@ -363,10 +391,16 @@ mod tests {
         .unwrap();
 
         let before: Vec<_> = super::super::entries(&data_dir).collect();
-        let mut sessions: Vec<_> = list(&data_dir, &sess_dir, &mut Known::default(), true)
-            .into_iter()
-            .map(|f| f.session)
-            .collect();
+        let mut sessions: Vec<_> = list(
+            &data_dir,
+            &sess_dir,
+            &mut Known::default(),
+            &mut Vec::new(),
+            true,
+        )
+        .into_iter()
+        .map(|f| f.session)
+        .collect();
         let after: Vec<_> = super::super::entries(&data_dir).collect();
         assert_eq!(after, before);
         sessions.sort_by(|a, b| a.id.cmp(&b.id));
@@ -387,9 +421,48 @@ mod tests {
                 &dir.0.join("data"),
                 &dir.0.join("sessions"),
                 &mut Known::default(),
+                &mut Vec::new(),
                 true
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn a_long_conversation_is_read_whole_and_only_after_a_change() {
+        let dir = TempDir::new("kiro-long");
+        let file = dir.0.join("data.sqlite3");
+        let db = Connection::open(&file).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversations_v2 (key TEXT, conversation_id TEXT, value TEXT, updated_at INTEGER)",
+        )
+        .unwrap();
+        let value = |first: &str| {
+            let prompts = [first, &"ї".repeat(400_000), "last"];
+            let entry = |prompt| json!({"user": {"content": {"Prompt": {"prompt": prompt}}}});
+            json!({"history": prompts.map(entry)}).to_string()
+        };
+        db.execute(
+            "INSERT INTO conversations_v2 VALUES ('/work/k', 'long', ?1, 1000)",
+            [value("first")],
+        )
+        .unwrap();
+        let mut known = Vec::new();
+        let mut title = || {
+            let all = list(&dir.0, &dir.0, &mut Known::default(), &mut known, true);
+            let [found] = all.try_into().ok().unwrap();
+            let prompts = load(&found.session).prompts;
+            assert_eq!(prompts.len(), 3);
+            assert_eq!(prompts[2], "last");
+            found.session.title
+        };
+        assert_eq!(title(), "first");
+        // With the same time and size it is not read again.
+        db.execute("UPDATE conversations_v2 SET value = ?1", [value("other")])
+            .unwrap();
+        assert_eq!(title(), "first");
+        db.execute("UPDATE conversations_v2 SET updated_at = 2000", [])
+            .unwrap();
+        assert_eq!(title(), "other");
     }
 }

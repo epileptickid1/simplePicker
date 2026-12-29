@@ -261,3 +261,86 @@ fn wait_exit(kq: &OwnedFd, limit: Option<Duration>) -> bool {
     }
     io::Error::last_os_error().kind() != ErrorKind::Interrupted
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sources::{TempDir, script};
+
+    /// Runs a script in a console and gives what it has drawn, how it has ended and the terminal that
+    /// it had, if it was still there.
+    fn run(dir: &TempDir, lines: &str) -> (String, ExitStatus, Option<u32>) {
+        let program = script(dir, "agent with a space", lines);
+        let (console, input, mut picture) = Console::open((80, 25), None).unwrap();
+        let args = ["--resume=1".into(), "$two \"&".into()];
+        let agent = console.start(&program, &args).unwrap();
+        let host = agent.host();
+        type_in(&input, "typed ї\r".as_bytes()).unwrap();
+        let status = agent.wait(Some(Duration::from_secs(20))).unwrap();
+        assert_eq!(agent.wait(None), Some(status));
+        drop(console);
+        let mut text = String::new();
+        picture.read_to_string(&mut text).unwrap();
+        (text, status, host)
+    }
+
+    #[test]
+    fn runs_a_program_in_a_console_of_its_own() {
+        let dir = TempDir::new("console");
+        let (text, status, host) = run(
+            &dir,
+            "read line\necho \"[$line]\" \"$@\" $(stty size)\ntty\nexit 7",
+        );
+        assert!(
+            text.contains("[typed ї] --resume=1 $two \"& 25 80\r\n/dev/ttys"),
+            "{text:?}"
+        );
+        assert_eq!(status.code(), Some(7));
+        assert!(host.is_some_and(|host| host != 0));
+    }
+
+    #[test]
+    fn something_that_goes_on_in_the_background_is_not_waited_for() {
+        let dir = TempDir::new("console-background");
+        let start = Instant::now();
+        // It has the console open and does not care that the agent has ended.
+        let lines = "(trap '' HUP; while echo more; do sleep 0.01; done) &\necho last";
+        let (text, status, _) = run(&dir, lines);
+        assert!(text.contains("last") && status.success(), "{text:?}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_closed_window_ends_the_agent() {
+        let dir = TempDir::new("console-close");
+        // The second one does not want to end. What it has started in the foreground is told too.
+        for (lines, signal) in [
+            ("echo ready\nsleep 60", libc::SIGHUP),
+            (
+                "trap '' HUP\necho ready\nwhile :; do sleep 1; done",
+                libc::SIGKILL,
+            ),
+        ] {
+            let program = script(&dir, "agent", lines);
+            let (console, _input, mut picture) = Console::open((80, 25), None).unwrap();
+            let agent = console.start(&program, &[]).unwrap();
+            assert_eq!(agent.wait(Some(Duration::from_millis(1))), None);
+            let mut text = [0; 100];
+            assert!(picture.read(&mut text).unwrap() > 0);
+            let start = Instant::now();
+            drop(console);
+            let status = agent.wait(Some(PATIENCE * 2)).unwrap();
+            let expected = std::os::unix::process::ExitStatusExt::from_raw(signal);
+            assert_eq!(status, expected);
+            let is_killed = start.elapsed() >= PATIENCE;
+            assert_eq!(is_killed, signal == libc::SIGKILL);
+        }
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_started_is_an_error() {
+        let (console, ..) = Console::open((80, 25), None).unwrap();
+        let error = console.start(Path::new("/nowhere/claude"), &[]);
+        assert_eq!(error.err().unwrap().kind(), io::ErrorKind::NotFound);
+    }
+}
