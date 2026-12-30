@@ -301,7 +301,7 @@ pub fn files(session: &Session, roots: &Roots) -> Result<Vec<PathBuf>, String> {
                     .to_owned(),
             );
         }
-        Agent::Kiro => kiro::files(session)?,
+        Agent::Kiro => kiro::files(&roots.kiro_data, session)?,
         Agent::Pi | Agent::Omp => session.logs.iter().map(|log| log.path.clone()).collect(),
         Agent::Grok | Agent::Vibe => session
             .logs

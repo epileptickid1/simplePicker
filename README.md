@@ -2,7 +2,7 @@
 
 A terminal picker for the sessions of Claude Code, Codex, agy, Kimi Code, GitHub Copilot CLI, OpenCode, Cursor CLI, Qwen Code, Cline, Goose, Kilo Code, Crush, Kiro CLI, pi, Oh My Pi, Grok Build, Factory Droid, Mistral Vibe and Hermes: find a chat in any project, see what it is doing, press `Enter` to go on with it. Go back to the list or to another chat at any time, the agent goes on working.
 
-- Searches titles, projects and your own messages, even if you typed in the wrong keyboard layout.
+- Searches titles, projects and your own messages, even if you typed in the wrong keyboard layout. In Mistral Vibe it finds only the first message, in Grok Build only the summaries and in the old text logs of Cursor only the titles.
 - Shows live statuses for Claude Code, Codex, agy, Kimi Code, GitHub Copilot CLI and OpenCode (OpenCode and older versions of Kimi Code tell it only while they are busy). The other agents have no circles yet, so simplePicker does not know whether their chats are open in another window or still working.
 - Keeps the list up to date by itself while chats go on in other windows.
 - Keeps any number of chats open at once and switches between them with one key.
@@ -68,7 +68,7 @@ You have to be allowed to write into the folder of the program. A version that y
 
 The keys with `Alt` are found by their place on the keyboard, so they work in any layout. `` Alt+` `` is the key to the left of `1`.
 
-On Linux the desktop and the terminal decide which keys reach simplePicker. KDE and niri use `` Alt+` `` themselves to switch between the windows of a program, so press `F12` there or take this shortcut away in their settings. Kitty and Alacritty send all of them. Konsole, GNOME Terminal and Ghostty keep `Alt` with digits for their own tabs as soon as there is more than one, you can change that in their settings. GNOME Terminal and `tmux` do not tell `Shift+Enter` from `Enter`, so there `Alt+Enter` starts a new chat, and they do not send `Ctrl` with digits.
+On Linux the desktop and the terminal decide which keys reach simplePicker. KDE and niri use `` Alt+` `` themselves to switch between the windows of a program, so press `F12` there or take this shortcut away in their settings: in niri put your own `binds` without `Alt+grave` into `recent-windows`. niri leaves the key alone only in layouts where it types another ASCII character, like `'` in the Ukrainian one. Kitty and Alacritty send all of them. Konsole, GNOME Terminal and Ghostty keep `Alt` with digits for their own tabs as soon as there is more than one, you can change that in their settings. GNOME Terminal and `tmux` do not tell `Shift+Enter` from `Enter`, so there `Alt+Enter` starts a new chat, and they do not send `Ctrl` with digits.
 
 ## Open chats
 
@@ -78,7 +78,7 @@ Each open chat gets the first free number and keeps it until its agent ends. The
 
 A chat that is hidden and idle for 30 minutes is closed and its number is free again, `Enter` on the session goes on with it. It stays open while its agent works or waits for you, while a command still runs in the background, while something is planned (`/loop` in Claude Code), and while there is a message in it that you have not sent.
 
-When you close simplePicker, chats that are working finish that in the background and are closed then, the others are closed at once. A chat that waits for your answer is closed too. Nothing is lost: you can resume all of them later.
+When you close simplePicker, chats that are working finish that in the background and are closed then, the others are closed at once. A chat that waits for your answer is closed too. The agents without circles do not tell whether they are working: their chats are closed when nothing has changed on their screen for about 10 seconds, even if the agent is only thinking. Nothing that is saved is lost: you can resume all of them later.
 
 Each open chat needs about 8 MB on top of the memory of its agent, on Linux 4 MB, and no processor time while it is silent.
 

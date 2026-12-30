@@ -338,13 +338,28 @@ pub fn load(session: &Session) -> Details {
     }
 }
 
-pub fn files(session: &Session) -> Result<Vec<PathBuf>, String> {
+/// Whether it is a session of Kiro v2: they are all in one file.
+pub fn is_in_database(session: &Session) -> bool {
+    let log = session.logs.first();
+    log.is_some_and(|log| log.path.extension().is_some_and(|e| e == "sqlite3"))
+}
+
+pub fn files(data_dir: &Path, session: &Session) -> Result<Vec<PathBuf>, String> {
     let Some(path) = session.logs.first().map(|l| &l.path) else {
         return Ok(Vec::new());
     };
-    if path.extension().is_some_and(|e| e == "sqlite3") {
+    if is_in_database(session) {
         return Err(
             "Kiro v2 keeps all sessions in one database, so there are no files to delete."
+                .to_owned(),
+        );
+    }
+    let db = data_dir.join("data.sqlite3");
+    let copy = "SELECT 1 FROM conversations_v2 WHERE conversation_id = ?1";
+    let has_copy = |db: Connection| db.query_row(copy, [&session.id], |_| Ok(())).is_ok();
+    if db.is_file() && super::database(&db).is_some_and(has_copy) {
+        return Err(
+            "Kiro has an older copy of this session in its database. It would come back."
                 .to_owned(),
         );
     }
@@ -407,10 +422,12 @@ mod tests {
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].title, "New V3");
         assert_eq!(load(&sessions[0]).prompts, ["v3 prompt"]);
-        assert_eq!(files(&sessions[0]).unwrap().len(), 2);
+        // Without its files the older copy would be shown again.
+        assert!(files(&data_dir, &sessions[0]).is_err());
+        assert_eq!(files(&dir.0, &sessions[0]).unwrap().len(), 2);
         assert_eq!(sessions[1].title, "v2 chat");
         assert_eq!(load(&sessions[1]).prompts, ["v2 chat"]);
-        assert!(files(&sessions[1]).is_err());
+        assert!(files(&data_dir, &sessions[1]).is_err());
     }
 
     #[test]

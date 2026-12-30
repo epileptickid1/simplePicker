@@ -12,6 +12,7 @@ use std::{iter, mem, thread};
 use crate::hold::{self, Message};
 use crate::launch;
 use crate::session::{Agent, Session, comparable};
+use crate::sources::kiro;
 use crate::system::Handle;
 use crate::system::bell::Bell;
 use crate::terminal::{self, Draft, Input, Size};
@@ -84,7 +85,12 @@ impl Visits {
     /// If this session, which has just appeared, may have been started here, this is when the chat
     /// came to the screen before that.
     pub fn start_of(&self, session: &Session) -> Option<SystemTime> {
-        if session.agent != self.agent || comparable(&session.cwd) != self.folder {
+        // Hermes does not tell where its sessions are.
+        let is_here = match session.agent {
+            Agent::Hermes if session.cwd.as_os_str().is_empty() => true,
+            _ => comparable(&session.cwd) == self.folder,
+        };
+        if session.agent != self.agent || !is_here {
             return None;
         }
         let created = session.logs.last().and_then(|log| {
@@ -99,6 +105,7 @@ impl Visits {
             | Agent::Kilo
             | Agent::Crush
             | Agent::Hermes => session.updated,
+            Agent::Kiro if kiro::is_in_database(session) => session.updated,
             _ => created.unwrap_or(session.updated),
         };
         let is_in = |(start, end): &&(SystemTime, Option<SystemTime>)| {

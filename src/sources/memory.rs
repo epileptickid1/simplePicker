@@ -40,6 +40,18 @@ pub struct Found {
     pub stamp: Stamp,
 }
 
+/// The titles from the last time by the ID and the time of the session. Finding the first message in
+/// a database takes a query for each session, so it is only done if something has happened.
+pub fn titles(known: &[Found]) -> HashMap<(&str, SystemTime), &str> {
+    let sessions = known.iter().map(|found| &found.session);
+    sessions
+        .map(|session| {
+            let id = (session.id.as_str(), session.updated);
+            (id, session.title.as_str())
+        })
+        .collect()
+}
+
 /// What is known about the logs of all agents.
 #[derive(Default)]
 pub struct Memory {
@@ -114,6 +126,8 @@ pub struct Known {
     logs: HashMap<PathBuf, Seen>,
     /// The files that tell something about all sessions.
     common: Vec<Stamp>,
+    /// See `follow`.
+    followed: Vec<Stamp>,
 }
 
 struct Seen {
@@ -136,6 +150,16 @@ impl Seen {
 }
 
 impl Known {
+    /// Everything will be read again if one of these files has changed since the last call. It is
+    /// for those that change too often to be among the `common` ones.
+    pub fn follow(&mut self, files: &[PathBuf]) {
+        let now: Vec<_> = files.iter().map(|path| stamp(path)).collect();
+        if now != self.followed {
+            self.logs.clear();
+            self.followed = now;
+        }
+    }
+
     /// The sessions in these logs. `files` gives a log and what else tells about its session.
     /// `read` is asked only about what is new or has changed.
     /// Everything is read again if one of the `common` files has changed.

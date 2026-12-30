@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::memory::Found;
+use super::memory::{Found, titles};
 use crate::session::{Agent, Details, Log, Session};
 
 const MAX_INDEX_BYTES: u64 = 8 * 1024 * 1024;
@@ -30,7 +30,7 @@ pub fn list(index: &Path, known: &mut Vec<Found>) -> Vec<Found> {
             continue;
         }
         if let Some(db) = super::database(&db_path)
-            && let Some(mut sessions) = sessions(&db, &db_path, &project_path)
+            && let Some(mut sessions) = sessions(&db, &db_path, &project_path, known)
         {
             found.append(&mut sessions);
         }
@@ -88,7 +88,7 @@ fn epoch(raw: i64) -> SystemTime {
     }
 }
 
-fn sessions(db: &Connection, file: &Path, cwd: &Path) -> Option<Vec<Found>> {
+fn sessions(db: &Connection, file: &Path, cwd: &Path, known: &[Found]) -> Option<Vec<Found>> {
     let columns = super::table_columns(db, "sessions")?;
     if !columns.contains("id") {
         return None;
@@ -108,6 +108,7 @@ fn sessions(db: &Connection, file: &Path, cwd: &Path) -> Option<Vec<Found>> {
         updated = col("updated_at"),
         created = col("created_at"),
     );
+    let titles = titles(known);
     let mut stmt = db.prepare(&sql).ok()?;
     let mut rows = stmt.query([]).ok()?;
     let mut out = Vec::new();
@@ -140,6 +141,10 @@ fn sessions(db: &Connection, file: &Path, cwd: &Path) -> Option<Vec<Found>> {
             .as_deref()
             .filter(|t| !PLACEHOLDER_TITLES.contains(&t.trim()))
             .and_then(super::title)
+            .or_else(|| {
+                let title = titles.get(&(id.as_str(), updated));
+                title.map(|&title| title.to_owned())
+            })
             .or_else(|| {
                 has_msgs
                     .then(|| first_prompt(db, &id, &msg_cols))
@@ -285,6 +290,21 @@ mod tests {
         assert_eq!(found[0].session.title, "Crush prompt");
         assert_eq!(found[0].session.cwd, project);
         assert_eq!(load(&found[0].session).prompts, ["Crush prompt"]);
+
+        // The first message is not looked for again until something happens.
+        let mut known = found;
+        let mut title = |change: &str| {
+            let db = Connection::open(data_dir.join("crush.db")).unwrap();
+            db.execute_batch(change).unwrap();
+            drop(db);
+            list(&index, &mut known)[0].session.title.clone()
+        };
+        let change = "UPDATE messages SET parts = replace(parts, 'Crush prompt', 'another')";
+        assert_eq!(title(change), "Crush prompt");
+        assert_eq!(
+            title("UPDATE sessions SET updated_at = 1797585170"),
+            "another"
+        );
     }
 
     #[test]

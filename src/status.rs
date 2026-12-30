@@ -108,33 +108,36 @@ impl Report {
     }
 }
 
-/// Asks an agent every two seconds until the other end of `stop` is dropped.
-pub fn watch(agent: Agent, roots: &Roots, stop: &Receiver<()>, tell: impl Fn(Report)) {
+/// Asks an agent every two seconds until the other end of `orders` is dropped, and at once after
+/// each order. `tell` gets the answer and whether it was ordered.
+pub fn watch(agent: Agent, roots: &Roots, orders: &Receiver<()>, tell: impl Fn(Report, bool)) {
     let claude = Claude::if_asked(agent);
     let state = || match &claude {
         Some(claude) if claude.is_costly.get() => state_files(&roots.claude),
         // Asking is as cheap as looking at files.
         _ => None,
     };
-    let work = || {
+    let work = |is_ordered| {
         let report = answer(agent, roots, claude.as_ref());
         let is_answered = report.answered;
-        tell(report);
+        tell(report, is_ordered);
         is_answered
     };
-    repeat(EVERY, AT_LEAST_EVERY, stop, state, work);
+    repeat(EVERY, AT_LEAST_EVERY, orders, state, work);
 }
 
-/// Repeats the work until the other end of `stop` is dropped. After work that is done, as it says
-/// itself, there is a longer pause for as long as the state is known and stays the same.
+/// Repeats the work until the other end of `orders` is dropped. After work that is done, as it says
+/// itself, there is a longer pause for as long as the state is known and stays the same. An order
+/// ends any pause, and the work is told that there was one.
 fn repeat<S: PartialEq>(
     every: Duration,
     at_least_every: Duration,
-    stop: &Receiver<()>,
+    orders: &Receiver<()>,
     state: impl Fn() -> Option<S>,
-    work: impl Fn() -> bool,
+    work: impl Fn(bool) -> bool,
 ) {
     let mut last: Option<(Instant, S)> = None;
+    let mut is_ordered = false;
     loop {
         let now = Instant::now();
         // It is looked at before the work: what changes during it may be missed.
@@ -142,15 +145,17 @@ fn repeat<S: PartialEq>(
         let is_same = last.as_ref().is_some_and(|(at, before)| {
             state.as_ref() == Some(before) && now.duration_since(*at) < at_least_every
         });
-        if !is_same {
-            let is_done = work();
+        if is_ordered || !is_same {
+            let is_done = work(is_ordered);
             last = state.filter(|_| is_done).map(|state| (now, state));
         }
         let next = now + every;
         let pause = next.saturating_duration_since(Instant::now());
-        if stop.recv_timeout(pause) != Err(RecvTimeoutError::Timeout) {
-            return;
-        }
+        is_ordered = match orders.recv_timeout(pause) {
+            Ok(()) => true,
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
     }
 }
 
@@ -1175,7 +1180,7 @@ pub fn has_commands(agent: u32, its_start: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::sync::mpsc;
     use std::thread;
 
@@ -1541,7 +1546,8 @@ mod tests {
                 times.set(times.get() + 1);
                 state(times.get())
             };
-            let work = || {
+            let work = |is_ordered: bool| {
+                assert!(!is_ordered);
                 works.set(works.get() + 1);
                 is_done
             };
@@ -1555,6 +1561,21 @@ mod tests {
         assert!(count(LATER, |_| None, true) > 2);
         assert!(count(LATER, |_| Some(7), false) > 2);
         assert!(count(SOON, |_| Some(7), true) > 2);
+
+        // An order does not wait for the end of the pause, nor for another state.
+        let (orders, ordered) = mpsc::channel();
+        orders.send(()).unwrap();
+        let orders = Cell::new(Some(orders));
+        let works = RefCell::new(Vec::new());
+        let work = |is_ordered| {
+            works.borrow_mut().push(is_ordered);
+            if is_ordered {
+                orders.take();
+            }
+            true
+        };
+        repeat(LATER, LATER, &ordered, || Some(7), work);
+        assert_eq!(works.into_inner(), [false, true]);
     }
 
     /// Milliseconds since 1970.

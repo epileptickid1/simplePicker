@@ -4,9 +4,8 @@
 //! - Legacy: `projects/<slug>/agent-transcripts/<id>.txt`.
 
 use std::collections::HashMap;
+use std::iter;
 use std::path::{Path, PathBuf};
-use std::slice;
-use std::sync::LazyLock;
 
 use serde_json::Value;
 
@@ -19,9 +18,15 @@ const MAX_META_BYTES: i64 = 128 * 1024;
 pub fn list(root: &Path, known: &mut Known, all: bool) -> Vec<Found> {
     let projects_dir = root.join("projects");
     if !projects_dir.is_dir() {
-        return known.sessions(&[] as &[PathBuf], slice::from_ref, &[], all, |_| None);
+        return known.sessions(&[] as &[Vec<PathBuf>], |files| files, &[], all, |_| None);
     }
-    let store_dbs = LazyLock::new(|| index_store_dbs(&root.join("chats")));
+    let stores = stores(&root.join("chats"));
+    // The database can appear after the log, and the title is only in it.
+    let files_of = |log: PathBuf, id: &str| -> Vec<_> {
+        let store = stores.get(id).into_iter();
+        let store = store.flat_map(|dir| [dir.join("store.db"), dir.join("store.db-wal")]);
+        iter::once(log).chain(store).collect()
+    };
     let mut entries = Vec::new();
     for project in super::entries(&projects_dir) {
         let slug = super::file_name(&project).to_owned();
@@ -40,13 +45,13 @@ pub fn list(root: &Path, known: &mut Known, all: bool) -> Vec<Found> {
                     .unwrap_or_default()
                     .to_owned();
                 if is_id(&id) {
-                    entries.push((item, slug.clone(), id, false));
+                    entries.push((files_of(item, &id), slug.clone(), id, false));
                 }
             } else if item.is_dir() {
                 let id = super::file_name(&item);
                 let jsonl = item.join(format!("{id}.jsonl"));
                 if is_id(id) && jsonl.is_file() {
-                    entries.push((jsonl, slug.clone(), id.to_owned(), true));
+                    entries.push((files_of(jsonl, id), slug.clone(), id.to_owned(), true));
                 }
             }
         }
@@ -57,9 +62,10 @@ pub fn list(root: &Path, known: &mut Known, all: bool) -> Vec<Found> {
             .entry(slug.clone())
             .or_insert_with(|| decode_dash_path(slug));
     }
-    let read = |(path, slug, id, is_jsonl): &(PathBuf, String, String, bool)| {
+    let read = |(files, slug, id, is_jsonl): &(Vec<PathBuf>, String, String, bool)| {
         let cwd = decoded.get(slug).and_then(Option::as_ref)?.clone();
-        let store_db = store_dbs.get(id);
+        let path = &files[0];
+        let store_db = files.get(1).filter(|store| store.is_file());
         if *is_jsonl && store_db.is_none() {
             return None;
         }
@@ -87,7 +93,7 @@ pub fn list(root: &Path, known: &mut Known, all: bool) -> Vec<Found> {
             }],
         })
     };
-    known.sessions(&entries, |(p, ..)| slice::from_ref(p), &[], all, read)
+    known.sessions(&entries, |(files, ..)| files, &[], all, read)
 }
 
 pub fn load(session: &Session) -> Details {
@@ -137,17 +143,13 @@ fn is_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn index_store_dbs(chats_dir: &Path) -> HashMap<String, PathBuf> {
-    let mut stores = HashMap::new();
-    for ws in super::entries(chats_dir) {
-        for session in super::entries(&ws) {
-            let db = session.join("store.db");
-            if db.is_file() {
-                stores.insert(super::file_name(&session).to_owned(), db);
-            }
-        }
-    }
-    stores
+/// The folders with the databases of the sessions by their IDs.
+fn stores(chats_dir: &Path) -> HashMap<String, PathBuf> {
+    let workspaces = super::entries(chats_dir);
+    let sessions = workspaces.flat_map(|workspace| super::entries(&workspace));
+    sessions
+        .map(|dir| (super::file_name(&dir).to_owned(), dir))
+        .collect()
 }
 
 fn read_store_meta(store_path: &Path) -> Option<String> {
@@ -270,14 +272,13 @@ fn solve(parts: &[&str], idx: usize, current: &Path, budget: &mut usize) -> Opti
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use std::fs;
 
-    #[cfg(unix)]
     use rusqlite::Connection;
 
     use super::*;
-    use crate::sources::{TempDir, list_once};
+    use crate::sources::memory::Memory;
+    use crate::sources::{TempDir, list_once, roots};
 
     #[cfg(unix)]
     #[test]
@@ -350,6 +351,50 @@ mod tests {
         assert_eq!(load(&sessions[0]).prompts, ["fix index", "add test"]);
         assert_eq!(files(&root, &sessions[0]).len(), 2);
         assert_eq!(sessions[1].id, legacy_id);
+    }
+
+    #[test]
+    fn sees_a_database_that_comes_after_the_log() {
+        let dir = TempDir::new("cursor-later");
+        let project = dir.0.join("proj");
+        fs::create_dir_all(&project).unwrap();
+        let slug = project.to_str().unwrap().trim_start_matches('/');
+        let slug = slug.replace(':', "").replace(['\\', '/'], "-");
+        let roots = roots(&dir.0);
+        let log = roots.cursor.join("projects").join(slug);
+        let log = log.join("agent-transcripts/chat1");
+        fs::create_dir_all(&log).unwrap();
+        let prompt =
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"chat hello"}]}}"#;
+        fs::write(log.join("chat1.jsonl"), prompt).unwrap();
+        let mut memory = Memory::default();
+        let mut titles = || -> Vec<_> {
+            let found = memory.list(&roots, true).into_iter();
+            found.map(|found| found.session.title).collect()
+        };
+        assert!(titles().is_empty());
+
+        let store = roots.cursor.join("chats/ws/chat1");
+        fs::create_dir_all(&store).unwrap();
+        assert!(titles().is_empty());
+        let change = |sql: &str| {
+            let db = Connection::open(store.join("store.db")).unwrap();
+            db.execute_batch(sql).unwrap();
+        };
+        change("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)");
+        assert_eq!(titles(), ["chat hello"]);
+        // The time of a file is not exact, but the size changes too.
+        let name = |name: &str| {
+            let filler = "x".repeat(9000);
+            let sql = "INSERT OR REPLACE INTO meta VALUES";
+            change(&format!(
+                r#"{sql} ('0', hex('{{"name":"{name}"}}')), ('{name}', '{filler}')"#
+            ));
+        };
+        for title in ["first", "second"] {
+            name(title);
+            assert_eq!(titles(), [title]);
+        }
     }
 
     #[test]

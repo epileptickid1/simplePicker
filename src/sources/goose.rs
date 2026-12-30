@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::memory::Found;
+use super::memory::{Found, titles};
 use crate::session::{Agent, Details, Log, Session};
 
 const PLACEHOLDER_NAMES: [&str; 4] = ["CLI Session", "New Chat", "ACP Session", "New session"];
@@ -16,7 +16,7 @@ pub fn list(file: &Path, known: &mut Vec<Found>) -> Vec<Found> {
         known.clear();
         return Vec::new();
     }
-    if let Some(found) = super::database(file).and_then(|db| sessions(&db, file)) {
+    if let Some(found) = super::database(file).and_then(|db| sessions(&db, file, known)) {
         *known = found;
     }
     known.clone()
@@ -30,7 +30,7 @@ fn epoch(raw: i64) -> SystemTime {
     }
 }
 
-fn sessions(db: &Connection, file: &Path) -> Option<Vec<Found>> {
+fn sessions(db: &Connection, file: &Path, known: &[Found]) -> Option<Vec<Found>> {
     let columns = super::table_columns(db, "sessions")?;
     if !columns.contains("id") || !columns.contains("working_dir") {
         return None;
@@ -59,6 +59,15 @@ fn sessions(db: &Connection, file: &Path) -> Option<Vec<Found>> {
         updated = col("updated_at", "NULL"),
         created = col("created_at", "NULL"),
     );
+    // Some messages have their time in milliseconds, the others in seconds. Asked for one by one,
+    // both are found in the index without looking at all messages.
+    let last = "SELECT max(
+            ifnull((SELECT max(created_timestamp) FROM messages
+                WHERE session_id = ?1 AND created_timestamp <= 10000000000), 0) * 1000,
+            ifnull((SELECT max(created_timestamp) FROM messages
+                WHERE session_id = ?1 AND created_timestamp > 10000000000), 0))";
+    let mut last = has_msgs.then(|| db.prepare(last).ok()).flatten();
+    let titles = titles(known);
     let mut stmt = db.prepare(&query).ok()?;
     let mut rows = stmt.query([]).ok()?;
     let mut out = Vec::new();
@@ -94,11 +103,14 @@ fn sessions(db: &Connection, file: &Path) -> Option<Vec<Found>> {
         let description = row.get::<_, Option<String>>(3).ok().flatten();
         let updated_str = row.get::<_, Option<String>>(7).ok().flatten();
         let created_str = row.get::<_, Option<String>>(8).ok().flatten();
-        let (last_msg, first_prompt) = if has_msgs {
-            first_and_last(db, &id, msg_cols.contains("metadata_json"))
-        } else {
-            (None, None)
-        };
+        let last_msg = last.as_mut().and_then(|last| {
+            let time = last.query_row([&id], |row| row.get(0)).ok()?;
+            (time > 0).then(|| epoch(time))
+        });
+        let updated = last_msg
+            .or_else(|| updated_str.as_deref().and_then(super::parse_iso_time))
+            .or_else(|| created_str.as_deref().and_then(super::parse_iso_time))
+            .unwrap_or(UNIX_EPOCH);
         let title = name
             .as_deref()
             .filter(|s| !PLACEHOLDER_NAMES.contains(&s.trim()))
@@ -109,12 +121,16 @@ fn sessions(db: &Connection, file: &Path) -> Option<Vec<Found>> {
                     .filter(|s| !PLACEHOLDER_NAMES.contains(&s.trim()))
                     .and_then(super::title)
             })
-            .or_else(|| first_prompt.as_deref().and_then(super::title))
+            .or_else(|| {
+                let title = titles.get(&(id.as_str(), updated));
+                title.map(|&title| title.to_owned())
+            })
+            .or_else(|| {
+                let has_meta = msg_cols.contains("metadata_json");
+                let prompt = has_msgs.then(|| first_prompt(db, &id, has_meta));
+                super::title(&prompt.flatten()?)
+            })
             .unwrap_or_else(|| id.clone());
-        let updated = last_msg
-            .or_else(|| updated_str.as_deref().and_then(super::parse_iso_time))
-            .or_else(|| created_str.as_deref().and_then(super::parse_iso_time))
-            .unwrap_or(UNIX_EPOCH);
         out.push(Found {
             session: Session {
                 agent: Agent::Goose,
@@ -134,21 +150,7 @@ fn sessions(db: &Connection, file: &Path) -> Option<Vec<Found>> {
     Some(out)
 }
 
-fn first_and_last(
-    db: &Connection,
-    id: &str,
-    has_meta: bool,
-) -> (Option<SystemTime>, Option<String>) {
-    let last: Option<i64> = db
-        .query_row(
-            "SELECT MAX(CASE WHEN created_timestamp > 10000000000 \
-                THEN created_timestamp ELSE created_timestamp * 1000 END) \
-             FROM messages WHERE session_id = ?1",
-            [id],
-            |row| row.get(0),
-        )
-        .ok()
-        .flatten();
+fn first_prompt(db: &Connection, id: &str, has_meta: bool) -> Option<String> {
     let meta_col = if has_meta { "metadata_json" } else { "NULL" };
     let sql = format!(
         "SELECT content_json, {meta_col} FROM messages \
@@ -156,18 +158,16 @@ fn first_and_last(
          ORDER BY CASE WHEN created_timestamp > 10000000000 \
             THEN created_timestamp ELSE created_timestamp * 1000 END, rowid LIMIT 10"
     );
-    let first = db.prepare(&sql).ok().and_then(|mut stmt| {
-        let mut rows = stmt.query([id]).ok()?;
-        while let Some(row) = rows.next().ok()? {
-            let content = row.get::<_, String>(0).ok()?;
-            let meta = row.get::<_, Option<String>>(1).ok().flatten();
-            if let Some(text) = user_text(&content, meta.as_deref()) {
-                return Some(text);
-            }
+    let mut stmt = db.prepare(&sql).ok()?;
+    let mut rows = stmt.query([id]).ok()?;
+    while let Some(row) = rows.next().ok()? {
+        let content = row.get::<_, String>(0).ok()?;
+        let meta = row.get::<_, Option<String>>(1).ok().flatten();
+        if let Some(text) = user_text(&content, meta.as_deref()) {
+            return Some(text);
         }
-        None
-    });
-    (last.map(epoch), first)
+    }
+    None
 }
 
 fn user_text(content_json: &str, metadata_json: Option<&str>) -> Option<String> {
@@ -273,6 +273,26 @@ mod tests {
             load(&found[0].session).prompts,
             ["Real Goose Prompt", "Second"]
         );
+
+        // The first message is not looked for again until something happens.
+        let mut known = found;
+        let mut look = |change: &str| {
+            let db = Connection::open(&file).unwrap();
+            db.execute_batch(change).unwrap();
+            drop(db);
+            let session = list(&file, &mut known).remove(0).session;
+            (session.title, session.updated)
+        };
+        let change = "UPDATE messages SET content_json = replace(content_json, 'Real', 'New')";
+        let last = epoch(1_797_580_200_500);
+        assert_eq!(look(change), ("Real Goose Prompt".to_owned(), last));
+        // This one has seconds again, after one with milliseconds.
+        let answer = "INSERT INTO messages (session_id, role, content_json, created_timestamp)
+            VALUES ('g1', 'assistant', '[]', 1797580300)";
+        let last = epoch(1_797_580_300);
+        assert_eq!(look(answer), ("New Goose Prompt".to_owned(), last));
+        let name = "UPDATE sessions SET name = 'Named'";
+        assert_eq!(look(name), ("Named".to_owned(), last));
     }
 
     #[test]

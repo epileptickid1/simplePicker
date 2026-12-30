@@ -94,6 +94,7 @@ const QUIET: Duration = Duration::from_millis(300);
 const QUIET_AT_MOST: Duration = Duration::from_secs(1);
 /// The parts of an escape sequence come together. After this long, what has come is all of it.
 const AT_ONCE: Duration = Duration::from_millis(50);
+const CHECKING_AGAIN: &str = "Checking once more that this session is not open…\nEsc: cancel";
 /// This many chats have a number, one for each digit.
 const NUMBERS: u8 = 10;
 
@@ -142,7 +143,14 @@ pub fn run(roots: Roots) -> io::Result<()> {
             app.round += 1;
             let following = follow(&roots, &memory, &tell);
             let watching = watch(&roots, app.round, &tell);
-            let Some(choice) = app.run(&mut terminal, &news, &bell)? else {
+            let ask = |agent| {
+                let mut agents = status::AGENTS.iter().zip(&watching);
+                if let Some((_, orders)) = agents.find(|(known, _)| **known == agent) {
+                    // This fails only if the thread has failed, and then there is a message.
+                    let _ = orders.send(());
+                }
+            };
+            let Some(choice) = app.run(&mut terminal, &news, &bell, ask)? else {
                 return Ok(());
             };
             // While a chat has the terminal, nobody sees the list.
@@ -239,6 +247,8 @@ enum News {
     End,
     /// The round it was asked in, see `App::round`.
     Statuses(usize, Agent, Report),
+    /// The last statuses of this agent in this round are the answer to `Action::Ask`.
+    Asked(usize, Agent),
     /// See `Chat::key`.
     Chat(usize, chat::Event),
     /// See `update::look`.
@@ -256,7 +266,12 @@ fn watch(
         let (watching, stop) = mpsc::channel();
         let (roots, tell) = (roots.clone(), tell.clone());
         thread::spawn(move || {
-            let tell = |report| tell(News::Statuses(round, agent, report));
+            let tell = |report, is_ordered| {
+                tell(News::Statuses(round, agent, report));
+                if is_ordered {
+                    tell(News::Asked(round, agent));
+                }
+            };
             status::watch(agent, &roots, &stop, tell);
         });
         watching
@@ -425,6 +440,8 @@ enum Action {
     Stay,
     Quit,
     Show(Choice),
+    /// Asks this agent at once which sessions are open.
+    Ask(Agent),
     /// The files of a session, see `sources::files`.
     Delete(Id, Vec<PathBuf>),
 }
@@ -451,6 +468,8 @@ enum Meaning<'a> {
 enum Wish {
     Open,
     Delete,
+    /// The same after you have confirmed it. Whether the agent has said once more what is open.
+    DeleteNow(bool),
     /// Only the chat, its session stays.
     Close,
 }
@@ -583,6 +602,7 @@ impl App {
         terminal: &mut DefaultTerminal,
         news: &Receiver<News>,
         bell: &Bell,
+        ask: impl Fn(Agent),
     ) -> io::Result<Option<Choice>> {
         loop {
             terminal.draw(|frame| self.draw(frame.buffer_mut()))?;
@@ -617,6 +637,7 @@ impl App {
                     }
                     return Ok(Some(choice));
                 }
+                Action::Ask(agent) => ask(agent),
                 Action::Delete(id, files) => {
                     self.forget(&id, files.len(), trash::recycle(&files));
                 }
@@ -888,6 +909,14 @@ impl App {
                         continue;
                     }
                 }
+                News::Asked(round, agent) => {
+                    if round == self.round
+                        && let Some((Wish::DeleteNow(is_checked), (asked, _))) = &mut self.asked
+                        && *asked == agent
+                    {
+                        *is_checked = true;
+                    }
+                }
                 News::List(items) => {
                     // The first session of all may be the one of a new chat.
                     items.iter().for_each(|item| self.see_new(&item.session));
@@ -1049,7 +1078,15 @@ impl App {
             let start = chat.visits.start_of(session)?;
             Some(((chat.is_new, start), chat))
         });
-        if let Some((_, chat)) = chats.max_by_key(|(key, _)| *key) {
+        let mut chats: Vec<_> = chats.collect();
+        if session.cwd.as_os_str().is_empty() {
+            // Without a folder it may be from anywhere, so there must be no doubt about the chat.
+            chats.retain(|((is_new, _), _)| *is_new);
+            if chats.len() > 1 {
+                return;
+            }
+        }
+        if let Some((_, chat)) = chats.into_iter().max_by_key(|(key, _)| *key) {
             let last = chat.id.clone();
             chat.set_session(&session.id);
             if mem::replace(&mut chat.is_only_here, true) {
@@ -1254,13 +1291,19 @@ impl App {
             (KeyCode::Enter, _) if is_new => self.prepare(installed()),
             (KeyCode::Enter, _) => {
                 return match asked {
-                    Some((Wish::Delete, id)) => self.delete(Some(&id)),
+                    Some((Wish::Delete, id)) => self.delete(Some(&id), false),
+                    // Another Enter does not hurry it.
+                    Some(asked @ (Wish::DeleteNow(_), _)) => {
+                        self.message = Some(CHECKING_AGAIN.to_owned());
+                        self.asked = Some(asked);
+                        Action::Stay
+                    }
                     Some((Wish::Open, id)) => self.open(Some(id)),
                     Some((Wish::Close, id)) => self.end_chat(Some(id)),
                     None => self.open(None),
                 };
             }
-            (KeyCode::Delete, _) => return self.delete(None),
+            (KeyCode::Delete, _) => return self.delete(None, false),
             (_, Some('w')) => return self.end_chat(None),
             (KeyCode::Up, _) | (_, Some('p')) => self.select(self.selected.saturating_sub(1)),
             (KeyCode::Down, _) | (_, Some('n')) => self.select(self.selected + 1),
@@ -1363,8 +1406,9 @@ impl App {
         }
     }
 
-    /// Deletes the selected session if it is the one you have `confirmed`. Before that it asks.
-    fn delete(&mut self, confirmed: Option<&Id>) -> Action {
+    /// Deletes the selected session if it is the one you have `confirmed`. Before that it asks you,
+    /// and then the agent, unless that `is_checked`: its last report can be some seconds old.
+    fn delete(&mut self, confirmed: Option<&Id>, is_checked: bool) -> Action {
         let Some(item) = self.current() else {
             return Action::Stay;
         };
@@ -1393,7 +1437,13 @@ impl App {
         };
         self.checking = !self.heard(id.0);
         if confirmed.is_some() && !self.checking {
-            return Action::Delete(id, files);
+            if is_checked || !status::AGENTS.contains(&id.0) {
+                return Action::Delete(id, files);
+            }
+            let agent = id.0;
+            self.message = Some(CHECKING_AGAIN.to_owned());
+            self.asked = Some((Wish::DeleteNow(false), id));
+            return Action::Ask(agent);
         }
         let choice = format!("Enter: move it to the {}   Esc: cancel", trash::NAME);
         self.message = Some(match (self.checking, is_known) {
@@ -1541,19 +1591,26 @@ impl App {
     /// Goes on with the session that was waiting for the answer of its agent.
     fn go_on(&mut self) -> Action {
         let asked = self.asked.clone();
-        let is_heard = |(_, id): &(Wish, Id)| self.checking && self.heard(id.0);
+        let is_heard = |(wish, id): &(Wish, Id)| match wish {
+            Wish::DeleteNow(is_checked) => *is_checked,
+            _ => self.checking && self.heard(id.0),
+        };
         let Some((wish, id)) = asked.filter(is_heard) else {
             return Action::Stay;
         };
         self.message = None;
         self.asked = None;
         // With its new status the session may have left the tab.
-        if self.current().map(Item::id) != Some(id) {
+        if self.current().map(Item::id).as_ref() != Some(&id) {
+            if matches!(wish, Wish::DeleteNow(_)) {
+                self.message = self.obstacle(&id, &[]);
+            }
             return Action::Stay;
         }
         match wish {
             Wish::Open => self.open(None),
-            Wish::Delete => self.delete(None),
+            Wish::Delete => self.delete(None, false),
+            Wish::DeleteNow(_) => self.delete(Some(&id), true),
             Wish::Close => self.end_chat(None),
         }
     }
@@ -1842,10 +1899,12 @@ impl App {
             Line::default(),
         ]);
         if let Some((prompt, last)) = self.prompt(item) {
-            let name = if last {
-                "last prompt"
-            } else {
-                "earlier prompt"
+            let name = match (session.agent, last) {
+                // Your messages are not read there, only these.
+                (Agent::Grok, _) => "summary",
+                (Agent::Vibe, _) => "first prompt",
+                (_, true) => "last prompt",
+                (_, false) => "earlier prompt",
             };
             lines.push(Line::styled(name, theme.dim));
             let rows = rows.saturating_sub(lines.len());
@@ -2211,6 +2270,7 @@ mod tests {
 
     use ratatui::buffer::Cell;
     use ratatui::style::Modifier;
+    use rusqlite::Connection;
     use serde_json::json;
 
     use super::*;
@@ -2733,6 +2793,19 @@ mod tests {
         assert_eq!(preview("first some"), earlier(prompts[0]));
         // The words are in different messages: any of them will do, the newest is better.
         assert_eq!(preview("parsers third"), last);
+    }
+
+    #[test]
+    fn says_what_is_not_your_last_message() {
+        for (agent, name) in [
+            (Agent::Grok, "summary"),
+            (Agent::Vibe, "first prompt"),
+            (Agent::Qwen, "last prompt"),
+        ] {
+            let mut app = app(vec![item(agent, HERE, 1, "title", &["text"])]);
+            let screen = screen(&mut app, 100, 28);
+            assert!(screen.contains(&format!("│ {name} ")), "{screen}");
+        }
     }
 
     #[test]
@@ -3409,6 +3482,81 @@ mod tests {
         assert_eq!(app.items.iter().filter(|item| item.is_new_chat).count(), 0);
     }
 
+    /// Reads the made-up sessions in the folders of the agents.
+    fn read_all(app: &mut App) {
+        let (sender, news) = mpsc::channel();
+        let tell = |report| sender.send(report).unwrap();
+        Told::default().look(&app.roots, true, &tell);
+        app.hear(&news);
+    }
+
+    #[test]
+    fn finds_the_session_of_a_new_chat_in_a_shared_database() {
+        let dir = TempDir::new("tui-shared");
+        let mut app = App::new(dir.0.clone(), sources::roots(&dir.0));
+        let kiro = app.roots.kiro_data.join("data.sqlite3");
+        let hermes = app.roots.hermes.clone();
+        let database = |file: &Path, sql: &str| {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            Connection::open(file).unwrap().execute_batch(sql).unwrap();
+        };
+        // Both are older than the chats.
+        database(
+            &kiro,
+            "CREATE TABLE conversations_v2
+                (key TEXT, conversation_id TEXT, value TEXT, updated_at INTEGER)",
+        );
+        let sql = "CREATE TABLE sessions (id TEXT, source TEXT, started_at REAL)";
+        database(&hermes, sql);
+        thread::sleep(Duration::from_millis(50));
+
+        let new = |agent, folder: &str| New {
+            agent,
+            id: None,
+            command: launch::new_chat(Path::new("agent"), &dir.0.join(folder)),
+            is_only_here: true,
+        };
+        let now = || {
+            // The databases have milliseconds.
+            thread::sleep(Duration::from_millis(5));
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+            now.unwrap()
+        };
+        let chat = start(&mut app, new(Agent::Kiro, "here"));
+        let here = dir.0.join("here").display().to_string();
+        let updated = now().as_millis();
+        let row = format!("('{here}', 'kiro-1', '{{}}', {updated})");
+        database(&kiro, &format!("INSERT INTO conversations_v2 VALUES {row}"));
+        read_all(&mut app);
+        assert_eq!((app.items.len(), &*app.chats[0].id), (1, "kiro-1"));
+        assert!(
+            matches!(press(&mut app, KeyCode::Enter), Action::Show(Choice::Open(key)) if key == chat)
+        );
+
+        // Hermes does not tell the folder. With one new chat there is no doubt.
+        let begin = |id: &str| {
+            let row = format!("('{id}', 'cli', {})", now().as_secs_f64());
+            database(&hermes, &format!("INSERT INTO sessions VALUES {row}"));
+        };
+        start(&mut app, new(Agent::Hermes, "one"));
+        begin("20261229_174500_first");
+        read_all(&mut app);
+        assert_eq!(app.items.len(), 2);
+        assert_eq!(app.chats[1].id, "20261229_174500_first");
+        // This one may be from another window: the chat has its own session already.
+        begin("20261229_174501_other");
+        read_all(&mut app);
+        assert_eq!(app.chats[1].id, "20261229_174500_first");
+        // And with two new chats nobody knows whose it is.
+        for folder in ["two", "three"] {
+            start(&mut app, new(Agent::Hermes, folder));
+        }
+        begin("20261229_174502_either");
+        read_all(&mut app);
+        assert!(app.chats[2..].iter().all(|chat| chat.is_new));
+        assert_eq!(app.items.len(), 6);
+    }
+
     #[test]
     fn finds_the_session_of_a_chat_by_its_process() {
         let me = std::process::id();
@@ -3541,6 +3689,21 @@ mod tests {
         app
     }
 
+    /// The agent has said once more what is open, in this round or a `later` one.
+    fn answer(app: &mut App, later: usize, agent: Agent) {
+        let round = app.round + later;
+        hear(app, News::Asked(round, agent));
+    }
+
+    /// Confirms the question. The agent says once more what is open, and that is the same.
+    fn confirm(app: &mut App) -> Action {
+        let agent = app.current().unwrap().session.agent;
+        assert!(matches!(press(app, KeyCode::Enter), Action::Ask(asked) if asked == agent));
+        assert!(matches!(app.go_on(), Action::Stay));
+        answer(app, 0, agent);
+        app.go_on()
+    }
+
     fn codex_id(n: u64) -> String {
         format!("01a20000-0000-7000-8000-0000000000{n:02}")
     }
@@ -3569,7 +3732,7 @@ mod tests {
         }
 
         press(&mut app, KeyCode::Delete);
-        let Action::Delete(id, files) = press(&mut app, KeyCode::Enter) else {
+        let Action::Delete(id, files) = confirm(&mut app) else {
             panic!("nothing is deleted");
         };
         assert_eq!(id, (Agent::Claude, "one-0".to_owned()));
@@ -3680,7 +3843,7 @@ mod tests {
         tell(&mut app, Agent::Codex, &[(&codex_id(98), None)]);
         press(&mut app, KeyCode::Delete);
         assert_eq!(app.message.as_deref(), Some(DELETE));
-        let action = press(&mut app, KeyCode::Enter);
+        let action = confirm(&mut app);
         assert!(matches!(action, Action::Delete(_, files) if files.len() == 2));
 
         // A session of Claude Code that no program has open can be deleted.
@@ -3721,7 +3884,7 @@ mod tests {
         tell(&mut app, Agent::Claude, &[("two-50", Some(Status::Ready))]);
         assert!(matches!(app.go_on(), Action::Stay));
         assert_eq!(app.message.as_deref(), Some(DELETE));
-        let action = press(&mut app, KeyCode::Enter);
+        let action = confirm(&mut app);
         assert!(matches!(action, Action::Delete(..)));
 
         app.round += 1;
@@ -3743,8 +3906,91 @@ mod tests {
             trash::NAME
         );
         assert!(screen(&mut app, 62, 28).ends_with(&question));
+        let action = confirm(&mut app);
+        assert!(matches!(action, Action::Delete(..)));
+    }
+
+    #[test]
+    fn asks_the_agent_once_more_before_deleting() {
+        let dir = TempDir::new("tui-delete-again");
+        let mut app = with_logs(&dir, &[Agent::Claude]);
+        let again = Some(CHECKING_AGAIN);
+        let sure = |app: &mut App| {
+            press(app, KeyCode::Delete);
+            assert_eq!(app.message.as_deref(), Some(DELETE));
+            let action = press(app, KeyCode::Enter);
+            assert!(matches!(action, Action::Ask(Agent::Claude)));
+            assert_eq!(app.message.as_deref(), again);
+        };
+        // Another Enter does not hurry it. Other answers and usual reports do not count.
+        sure(&mut app);
+        assert!(matches!(press(&mut app, KeyCode::Enter), Action::Stay));
+        tell(&mut app, Agent::Claude, &[("two-50", Some(Status::Ready))]);
+        answer(&mut app, 0, Agent::Codex);
+        answer(&mut app, 1, Agent::Claude);
+        assert!(matches!(app.go_on(), Action::Stay));
+        assert_eq!(app.message.as_deref(), again);
+        // You have changed your mind.
+        press(&mut app, KeyCode::Esc);
+        answer(&mut app, 0, Agent::Claude);
+        assert!(matches!(app.go_on(), Action::Stay));
+        assert!(app.message.is_none() && app.asked.is_none());
+
+        // It has been opened in the last moment. In its tab it is not there any more.
+        for tab in [0, 4] {
+            tell(&mut app, Agent::Claude, &[]);
+            app.tab = tab;
+            app.filter();
+            sure(&mut app);
+            tell(&mut app, Agent::Claude, &[("one-0", Some(Status::Working))]);
+            answer(&mut app, 0, Agent::Claude);
+            assert!(matches!(app.go_on(), Action::Stay));
+            assert!(app.asked.is_none());
+            let message = app.message.as_deref().unwrap();
+            assert!(message.contains("is open (working)"), "{message}");
+        }
+
+        // Nobody can be asked about the sessions of the others.
+        let mut app = with_logs(&dir, &[Agent::Qwen]);
+        press(&mut app, KeyCode::Delete);
         let action = press(&mut app, KeyCode::Enter);
         assert!(matches!(action, Action::Delete(..)));
+    }
+
+    #[test]
+    fn does_not_delete_what_a_branch_in_the_database_of_codex_needs() {
+        let dir = TempDir::new("tui-delete-fork");
+        let mut app = with_logs(&dir, &[Agent::Codex]);
+        let logs = app.roots.codex.join("sessions");
+        let database = Connection::open(app.roots.codex.join("state_5.sqlite")).unwrap();
+        let sql = "CREATE TABLE threads (id TEXT, cwd TEXT, title TEXT)";
+        database.execute(sql, []).unwrap();
+        for (n, title) in [(0, "one"), (50, "two")] {
+            let id = codex_id(n);
+            let mut about = json!({"id": id, "source": "cli"});
+            if n > 0 {
+                let base = json!({"thread_id": codex_id(0), "end_ordinal_exclusive": 5});
+                about["history_base"] = base;
+            }
+            let row = json!({"type": "session_meta", "payload": about}).to_string();
+            let name = format!("rollout-2026-12-27T00-00-00-{id}.jsonl");
+            fs::write(logs.join(name), row).unwrap();
+            let sql = "INSERT INTO threads VALUES (?1, '/work', ?2)";
+            database.execute(sql, [&id, title]).unwrap();
+        }
+        drop(database);
+        read_all(&mut app);
+        let one = (Agent::Codex, codex_id(0));
+        app.select_session(Some(&one));
+        assert_eq!((app.shown.len(), selected(&app)), (2, "one"));
+        press(&mut app, KeyCode::Delete);
+        let reason = "This session cannot be deleted, another one goes on from it:\ntwo";
+        assert_eq!(app.message.as_deref(), Some(reason));
+        // The branch itself is not needed by anyone.
+        press(&mut app, KeyCode::Esc);
+        app.select_session(Some(&(Agent::Codex, codex_id(50))));
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.message.as_deref(), Some(DELETE));
     }
 
     #[test]
